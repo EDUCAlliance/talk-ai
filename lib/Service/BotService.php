@@ -17,6 +17,8 @@ use OCA\EducAI\Db\ConversationMapper;
 use OCA\EducAI\Db\EmbeddingMapper;
 use OCA\EducAI\Db\Tool;
 use OCA\EducAI\Db\ToolMapper;
+use OCA\EducAI\Exception\AgentBudgetExhaustedException;
+use OCA\EducAI\Exception\AgentRunInterruptedException;
 use OCA\EducAI\Exception\AuthorizationException;
 use OCA\EducAI\Exception\ContextLengthExceededException;
 use OCA\EducAI\Exception\ModelNotReleasedException;
@@ -52,6 +54,9 @@ class BotService {
 	public const TEMPERATURE_NOT_PROVIDED = '__educai_temperature_not_provided__';
 	private const AI_SERVICE_UNAVAILABLE_MESSAGE = "Sorry, I'm having trouble connecting to the AI service right now. Please try again later.";
 	private const CONTEXT_LIMIT_MESSAGE = "This request is too large for the model's context window. Please shorten your message, reduce the conversation context, or choose a model with a larger context window.";
+	private const STEP_LIMIT_NOTICE = 'Response possibly incomplete: step limit for one request reached. Ask me to continue if something is missing.';
+	private const STEP_LIMIT_MESSAGE = 'I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages.';
+	private const TIME_LIMIT_MESSAGE = 'I could not finish this request: it took longer than one request may run. Please ask for a smaller part, or try again.';
 
 	private BotMapper $botMapper;
 	private ConversationMapper $conversationMapper;
@@ -1114,7 +1119,8 @@ class BotService {
 		}
 		if ($attachmentSummary['has_room_documents'] && $hasRoomDocumentTool) {
 			$systemPrompt .= "\n\n## Current Room Document Context\n";
-			$systemPrompt .= "This Talk room contains uploaded room-scoped documents for the current bot. When the user refers to files uploaded in this chat, search them with `room_search_documents` before answering.\n";
+			$systemPrompt .= "This Talk room contains uploaded room-scoped documents for the current bot. When the user refers to files uploaded in this chat, look into them before answering.\n";
+			$systemPrompt .= "For a task on a whole document (summarize, review, translate, rewrite or improve it), read it in order with `room_read_document`. For a specific question, search it with `room_search_documents`, which returns excerpts only.\n";
 			$systemPrompt .= 'Available room-document attachments from the current turn: ' . implode(', ', $attachmentSummary['document_names']) . ".\n";
 		}
 		if ($hasRoomImageTool) {
@@ -1129,7 +1135,7 @@ class BotService {
 			$systemPrompt .= "You have access to a knowledge base with indexed documents. Use it when it is relevant to the user's requested scope:\n\n";
 			if ($attachmentSummary['has_room_documents'] && $hasRoomDocumentTool) {
 				$systemPrompt .= "1. **Respect explicit scope**: If the user explicitly requests a different source or tool and does not ask about these documents, follow that request without calling a document-search tool.\n";
-				$systemPrompt .= "2. **Prefer room documents first**: If the question is about files uploaded in the current Talk chat, call `room_search_documents` first.\n";
+				$systemPrompt .= "2. **Prefer room documents first**: If the question is about files uploaded in the current Talk chat, call `room_search_documents` or `room_read_document` first.\n";
 				$systemPrompt .= "3. **Use the global KB for bot knowledge**: For the bot's permanent knowledge base, call `rag_search_documents`.\n";
 				$systemPrompt .= "4. **Do not guess about documents**: Search before answering when the answer should come from uploaded documents.\n";
 				$systemPrompt .= "5. **How to search**: Convert the user's question into search keywords.\n";
@@ -1241,6 +1247,7 @@ class BotService {
 					'bot_id' => $effectiveBot->getId(),
 					'built_in_tools' => $builtInToolLoadout,
 					'trace_run_id' => $traceRunId,
+					'read_output_budget' => $this->settingsService->getAgentReadOutputBudget(),
 				], static fn ($value) => $value !== null);
 				$agentOptions['on_tool_progress'] = $toolProgress;
 
@@ -1302,21 +1309,44 @@ class BotService {
 						'status' => 'incomplete',
 						'payload' => ['finish_reason' => 'length', 'visible_content' => false],
 					]);
-					return $this->translateOutputLimitMessage(
+					return $this->translateNotice(
 						'The model reached its output limit without a usable response. Ask for a shorter answer or contact your administrator to increase the output limit.',
 						$userId
 					);
 				}
-				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateOutputLimitMessage(
+				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateNotice(
 					'Response incomplete: output limit reached.',
 					$userId
 				) . '_';
 			}
 
-			if ($agentStatus !== 'completed' && !$incomplete) {
+			// A run that reaches a limit on its steps ends with a turn that answers without tools (see
+			// AgentExecutor). Whatever the model wrote there is the answer, with a note about the limit.
+			$stepLimited = $agentStatus === 'incomplete'
+				&& in_array($terminalReason, ['max_turns', 'max_tool_calls', 'repetition_limit'], true)
+				&& trim($assistantMessage) !== '';
+			if ($stepLimited) {
+				$discardAssistantBuffer();
+				if ($onIncomplete !== null) {
+					try {
+						$onIncomplete($terminalReason);
+					} catch (\Throwable $statusCallbackError) {
+						$this->logger->warning('Failed to propagate incomplete response status', [
+							'trace_run_id' => $traceRunId,
+							'exception' => $statusCallbackError,
+						]);
+					}
+				}
+				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateNotice(self::STEP_LIMIT_NOTICE, $userId) . '_';
+			}
+
+			if ($agentStatus !== 'completed' && !$incomplete && !$stepLimited) {
 				$discardAssistantBuffer();
 				if ($terminalReason === ContextLengthExceededException::REASON) {
 					throw new ContextLengthExceededException();
+				}
+				if ($agentStatus === 'budget_exhausted' || in_array($terminalReason, ['max_turns', 'max_tool_calls', 'repetition_limit'], true)) {
+					throw new AgentBudgetExhaustedException($terminalReason);
 				}
 				throw new Exception('Agent execution terminated: ' . $terminalReason);
 			}
@@ -1379,12 +1409,12 @@ class BotService {
 			]);
 
 			$this->traceService?->recordEvent($traceRunId, 'assistant_response', [
-				'status' => $incomplete ? 'incomplete' : 'ok',
+				'status' => $incomplete || $stepLimited ? 'incomplete' : 'ok',
 				'payload' => [
 					'bot_id' => $effectiveBot->getId(),
 					'finish_reason' => $agentResult['finishReason'] ?? null,
 					'tool_invocations' => count($toolInvocations),
-				],
+				] + ($stepLimited ? ['terminal_reason' => $terminalReason] : []),
 				'result' => [
 					'content' => $assistantMessage,
 				],
@@ -1434,10 +1464,24 @@ class BotService {
 				}
 			}
 
-			return $e instanceof ContextLengthExceededException
-				? self::CONTEXT_LIMIT_MESSAGE
-				: self::AI_SERVICE_UNAVAILABLE_MESSAGE;
+			if ($e instanceof ContextLengthExceededException) {
+				return self::CONTEXT_LIMIT_MESSAGE;
+			}
+			if ($e instanceof AgentBudgetExhaustedException) {
+				return $this->budgetExhaustedMessage($e->getReason(), $userId);
+			}
+
+			return self::AI_SERVICE_UNAVAILABLE_MESSAGE;
 		}
+	}
+
+	/** What the user reads when a run ended at a limit without an answer. Only provider trouble is "unavailable". */
+	private function budgetExhaustedMessage(string $reason, string $userId): string {
+		return match ($reason) {
+			'max_turns', 'max_tool_calls', 'repetition_limit' => $this->translateNotice(self::STEP_LIMIT_MESSAGE, $userId),
+			AgentRunInterruptedException::REASON_WALL_CLOCK => $this->translateNotice(self::TIME_LIMIT_MESSAGE, $userId),
+			default => self::AI_SERVICE_UNAVAILABLE_MESSAGE,
+		};
 	}
 
 	/**
@@ -1541,7 +1585,7 @@ class BotService {
 		return $result['text'];
 	}
 
-	private function translateOutputLimitMessage(string $message, string $userId): string {
+	private function translateNotice(string $message, string $userId): string {
 		if ($this->l10nFactory === null) {
 			return $message;
 		}

@@ -8,6 +8,7 @@ use OCA\EducAI\AppInfo\Application;
 use OCA\EducAI\Db\EmbeddingMapper;
 use OCA\EducAI\Db\RoomDocumentEmbedding;
 use OCA\EducAI\Db\RoomDocumentEmbeddingMapper;
+use OCA\EducAI\Db\RoomDocumentSource;
 use OCA\EducAI\Db\RoomDocumentSourceMapper;
 use OCA\EducAI\Db\RoomImageEmbedding;
 use OCA\EducAI\Db\RoomImageEmbeddingMapper;
@@ -61,7 +62,9 @@ class BuiltInToolProviderTest extends TestCase {
 		$this->assertArrayHasKey('offset', $readTool['schema']['properties']);
 		$this->assertArrayHasKey('limit', $readTool['schema']['properties']);
 		$this->assertSame(0, $readTool['schema']['properties']['offset']['default']);
-		$this->assertSame(3000, $readTool['schema']['properties']['limit']['default']);
+		// How much one read returns is the agent's decision, so the schema names no default.
+		$this->assertArrayNotHasKey('default', $readTool['schema']['properties']['limit']);
+		$this->assertStringContainsString('limited amount of text', $readTool['description']);
 	}
 
 	public function testBuiltInToolsExposeInternalPolicyMetadata(): void {
@@ -167,6 +170,158 @@ class BuiltInToolProviderTest extends TestCase {
 		$this->assertFalse($result['isError']);
 		$this->assertStringContainsString('handout.pdf', $result['content'][0]['text']);
 		$this->assertStringContainsString('30 April', $result['content'][0]['text']);
+		$hint = strpos($result['content'][0]['text'], 'These are excerpts, not whole documents. To read a document in order from the start, call `room_read_document`');
+		$this->assertIsInt($hint, 'Excerpts are not the document');
+		$this->assertLessThan(
+			strpos($result['content'][0]['text'], '**Source 1:**'),
+			$hint,
+			'The hint stands before the excerpts, where the tool output limit cannot cut it off'
+		);
+	}
+
+	public function testRoomReadToolComesWithTheRoomSearch(): void {
+		$tools = array_column($this->createProvider()->getAvailableTools(), null, 'name');
+
+		$read = $tools[BuiltInToolProvider::TOOL_ROOM_READ];
+		$this->assertSame(BuiltInToolProvider::TOOL_ROOM_SEARCH, $read['implied_by'], 'One switch in the bot form: read documents in chat');
+		$this->assertArrayNotHasKey('implied_by', $tools[BuiltInToolProvider::TOOL_ROOM_SEARCH]);
+		$this->assertSame(ToolExecutionPolicyService::KIND_READ, $read['policy']['kind']);
+		$this->assertTrue($read['policy']['read_only']);
+		$this->assertSame(['document', 'offset', 'limit'], array_keys($read['schema']['properties']));
+		$this->assertArrayNotHasKey('required', $read['schema']);
+		$this->assertStringContainsString('has_more=true', $read['description']);
+		$this->assertStringContainsString('room_search_documents', $read['description']);
+		$this->assertStringContainsString('room_read_document', $tools[BuiltInToolProvider::TOOL_ROOM_SEARCH]['description']);
+		$this->assertTrue($this->createProvider()->isBuiltInTool(BuiltInToolProvider::TOOL_ROOM_READ));
+	}
+
+	public function testRoomReadReturnsTheDocumentInOrderFromItsStoredChunks(): void {
+		$text = implode(' ', array_map(static fn (int $i): string => 'Wört' . $i, range(1, 400)));
+		$sources = $this->createMock(RoomDocumentSourceMapper::class);
+		$sources->method('findByBotAndRoom')->with(7, 'room-a')->willReturn([
+			$this->roomDocument(5, 'Seite.md'),
+			$this->roomDocument(6, 'pending.pdf', 'pending'),
+		]);
+		$embeddings = $this->createMock(RoomDocumentEmbeddingMapper::class);
+		$embeddings->expects($this->once())->method('findChunkTextsBySource')->with(5)->willReturn($this->storedChunks($text, 750, 50));
+		$embeddings->expects($this->never())->method('findByBotRoomAndModel');
+		$provider = $this->createProvider(roomDocumentEmbeddingMapper: $embeddings, roomDocumentSourceMapper: $sources);
+		$provider->setInvocationContext(['bot_id' => 7, 'room_token' => 'room-a', 'attachments' => [], 'document_source_ids' => []]);
+		$total = mb_strlen($text, 'UTF-8');
+
+		$first = $this->decodeJson($provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => 'seite.md', 'limit' => 1000]));
+		$rest = $this->decodeJson($provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => '5', 'offset' => $first['next_offset']]));
+
+		$this->assertSame(
+			['success' => true, 'action' => 'read', 'document' => 'Seite.md', 'document_id' => 5, 'offset' => 0, 'limit' => 1000,
+				'returned_length' => 1000, 'total_length' => $total, 'has_more' => true, 'next_offset' => 1000],
+			array_diff_key($first, ['content' => true])
+		);
+		$this->assertSame(mb_substr($text, 0, 1000, 'UTF-8'), $first['content']);
+		$this->assertSame(1000, $rest['offset']);
+		$this->assertFalse($rest['has_more']);
+		$this->assertNull($rest['next_offset']);
+		$this->assertSame($text, $first['content'] . $rest['content'], 'The overlap of the chunks is not repeated');
+	}
+
+	public function testRoomReadWithoutANameReadsTheOnlyDocumentOrTheOneOfTheCurrentMessage(): void {
+		$embeddings = $this->createMock(RoomDocumentEmbeddingMapper::class);
+		$embeddings->method('findChunkTextsBySource')->willReturnCallback(
+			static fn (int $sourceId): array => [['index' => 0, 'text' => 'Text of document ' . $sourceId, 'offset' => 0]]
+		);
+		foreach ([
+			'only document' => [[$this->roomDocument(5, 'a.md')], [], 5],
+			'document of the current message' => [[$this->roomDocument(9, 'new.md'), $this->roomDocument(5, 'a.md')], [9], 9],
+			'several documents' => [[$this->roomDocument(9, 'new.md'), $this->roomDocument(5, 'a.md')], [], null],
+		] as $label => [$documents, $currentIds, $expectedId]) {
+			$sources = $this->createMock(RoomDocumentSourceMapper::class);
+			$sources->method('findByBotAndRoom')->willReturn($documents);
+			$provider = $this->createProvider(roomDocumentEmbeddingMapper: $embeddings, roomDocumentSourceMapper: $sources);
+			$provider->setInvocationContext(['bot_id' => 7, 'room_token' => 'room-a', 'attachments' => [], 'document_source_ids' => $currentIds]);
+
+			$result = $this->decodeJson($provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, []));
+
+			if ($expectedId === null) {
+				$this->assertSame('list', $result['action'], $label);
+				$this->assertSame([['id' => 9, 'name' => 'new.md', 'uploaded' => '2026-11-27'], ['id' => 5, 'name' => 'a.md', 'uploaded' => '2026-11-27']], $result['documents']);
+				$this->assertSame(0, $result['omitted_count']);
+			} else {
+				$this->assertSame('Text of document ' . $expectedId, $result['content'], $label);
+			}
+		}
+	}
+
+	public function testRoomReadNamesTheDocumentsWhenAReferenceDoesNotFitExactlyOne(): void {
+		$sources = $this->createMock(RoomDocumentSourceMapper::class);
+		$sources->method('findByBotAndRoom')->willReturn([
+			$this->roomDocument(9, 'Report 2026.pdf'),
+			$this->roomDocument(5, 'Report 2025.pdf'),
+			$this->roomDocument(4, 'notes.md'),
+		]);
+		$embeddings = $this->createMock(RoomDocumentEmbeddingMapper::class);
+		$embeddings->method('findChunkTextsBySource')->willReturn([['index' => 0, 'text' => 'Notes', 'offset' => null]]);
+		$provider = $this->createProvider(roomDocumentEmbeddingMapper: $embeddings, roomDocumentSourceMapper: $sources);
+		$provider->setInvocationContext(['bot_id' => 7, 'room_token' => 'room-a', 'attachments' => [], 'document_source_ids' => []]);
+
+		$ambiguous = $provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => 'report']);
+		$missing = $provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => 'budget.xlsx']);
+		$partOfAName = $this->decodeJson($provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => 'NOTES']));
+
+		$this->assertTrue($ambiguous['isError']);
+		$this->assertSame('document_ambiguous', $ambiguous['error']['code']);
+		$this->assertStringContainsString('"id":9', $ambiguous['content'][0]['text']);
+		$this->assertStringContainsString('"id":5', $ambiguous['content'][0]['text']);
+		$this->assertStringNotContainsString('notes.md', $ambiguous['content'][0]['text']);
+		$this->assertTrue($missing['isError']);
+		$this->assertSame('document_not_found', $missing['error']['code']);
+		$this->assertStringContainsString('notes.md', $missing['content'][0]['text']);
+		$this->assertSame('Notes', $partOfAName['content']);
+	}
+
+	public function testRoomReadNeedsARoomAndAReadableDocument(): void {
+		$sources = $this->createMock(RoomDocumentSourceMapper::class);
+		$sources->method('findByBotAndRoom')->willReturn([$this->roomDocument(6, 'scan.pdf', 'empty')]);
+		$provider = $this->createProvider(roomDocumentSourceMapper: $sources);
+
+		$provider->setInvocationContext(['bot_id' => 7, 'room_token' => null, 'attachments' => []]);
+		$this->assertTrue($provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, [])['isError']);
+
+		$provider->setInvocationContext(['bot_id' => 7, 'room_token' => 'room-a', 'attachments' => []]);
+		$result = $provider->executeTool(BuiltInToolProvider::TOOL_ROOM_READ, ['document' => 'scan.pdf']);
+		$this->assertTrue($result['isError']);
+		$this->assertSame('no_room_documents', $result['error']['code']);
+	}
+
+	private function roomDocument(int $id, string $name, string $status = 'ready'): RoomDocumentSource {
+		$source = new RoomDocumentSource();
+		$source->setId($id);
+		$source->setDisplayName($name);
+		$source->setStatus($status);
+		$source->setCreatedAt(1795780000);
+		$source->setLastIndexedAt(1795780000);
+
+		return $source;
+	}
+
+	/**
+	 * Chunks as an older version stored them: cut at the settings, without their offset.
+	 *
+	 * @return array<int,array{index:int,text:string,offset:?int}>
+	 */
+	private function storedChunks(string $text, int $size, int $overlap): array {
+		$chunks = [];
+		for ($offset = 0, $index = 0; $offset < mb_strlen($text, 'UTF-8'); $offset += $size - $overlap, $index++) {
+			$chunks[] = ['index' => $index, 'text' => mb_substr($text, $offset, $size, 'UTF-8'), 'offset' => null];
+		}
+
+		return $chunks;
+	}
+
+	/** @return array<string,mixed> */
+	private function decodeJson(array $result): array {
+		$this->assertFalse($result['isError'], $result['content'][0]['text'] ?? '');
+
+		return json_decode($result['content'][0]['text'], true, 512, JSON_THROW_ON_ERROR);
 	}
 
 	public function testRoomSearchFallsBackToCurrentDocumentAtLowerThreshold(): void {
@@ -464,6 +619,7 @@ class BuiltInToolProviderTest extends TestCase {
 		?RoomImageSourceMapper $roomImageSourceMapper = null,
 		?WikiService $wikiService = null,
 		?EmbeddingMapper $embeddingMapper = null,
+		?RoomDocumentSourceMapper $roomDocumentSourceMapper = null,
 	): BuiltInToolProvider {
 		$settingsService = $this->createMock(SettingsService::class);
 		$settingsService->method('getRagConfig')
@@ -497,7 +653,7 @@ class BuiltInToolProviderTest extends TestCase {
 			$embeddingMapper ?? $this->createMock(EmbeddingMapper::class),
 			$embeddingClient ?? $this->createMock(EmbeddingClient::class),
 			$roomDocumentEmbeddingMapper ?? $this->createMock(RoomDocumentEmbeddingMapper::class),
-			$this->createMock(RoomDocumentSourceMapper::class),
+			$roomDocumentSourceMapper ?? $this->createMock(RoomDocumentSourceMapper::class),
 			$roomImageEmbeddingMapper ?? $this->createMock(RoomImageEmbeddingMapper::class),
 			$roomImageSourceMapper ?? $this->createMock(RoomImageSourceMapper::class),
 			$this->createMock(AttachmentResolver::class),

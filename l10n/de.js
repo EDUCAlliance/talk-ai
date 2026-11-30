@@ -2085,6 +2085,9 @@ OC.L10N.register(
     "People who join a public conversation without an account." : "Personen, die ohne Konto an einer öffentlichen Unterhaltung teilnehmen.",
     "The bot answers guests in conversations where a signed-in person has activated it. Guests get the same answers as everyone else, including what the bot knows from its sources." : "Der Bot antwortet Gästen in Unterhaltungen, in denen eine angemeldete Person ihn aktiviert hat. Gäste erhalten dieselben Antworten wie alle anderen, auch das, was der Bot aus seinen Quellen weiß.",
     "{audience}, also guests" : "{audience}, auch Gäste",
-    "Also answers guests" : "Antwortet auch Gästen"
+    "Also answers guests" : "Antwortet auch Gästen",
+    "Response possibly incomplete: step limit for one request reached. Ask me to continue if something is missing." : "Antwort möglicherweise unvollständig: Schrittlimit für eine Anfrage erreicht. Fehlt etwas, dann schreib mir, dass ich weitermachen soll.",
+    "I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages." : "Ich konnte diese Anfrage nicht abschließen: Sie hätte mehr Schritte gebraucht, als eine Anfrage erlaubt. Bitte frage nach einem kleineren Teil oder teile die Aufgabe auf mehrere Nachrichten auf.",
+    "I could not finish this request: it took longer than one request may run. Please ask for a smaller part, or try again." : "Ich konnte diese Anfrage nicht abschließen: Sie hat länger gedauert, als eine Anfrage laufen darf. Bitte frage nach einem kleineren Teil oder versuche es erneut."
 },
 "nplurals=2; plural=(n != 1);");

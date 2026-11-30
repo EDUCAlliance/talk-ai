@@ -945,4 +945,33 @@ class SettingsServiceTest extends TestCase {
 		$values = ['educai/docling_pipeline' => 'asr', 'educai/docling_vlm_preset' => 'bad preset'];
 		$this->assertSame(['pipeline' => '', 'vlm_preset' => 'default'], $service->getDoclingPipelineOptions());
 	}
+	public function testReadBudgetOfARequestComesFromTheAppConfigWithinItsBounds(): void {
+		$value = '';
+		$config = $this->createMock(\OCP\IConfig::class);
+		$config->method('getAppValue')->willReturnCallback(function (string $app, string $key, string $default = '') use (&$value): string {
+			$this->assertSame('educai', $app);
+			$this->assertSame('agent_read_budget_chars', $key);
+			return $value !== '' ? $value : $default;
+		});
+		$service = new SettingsService(
+			$this->createMock(SettingsMapper::class), $this->createMock(CredentialService::class),
+			$this->createMock(TalkBotRegistrationService::class), $this->createMock(LoggerInterface::class),
+			$this->createMock(\OCA\EducAI\Service\EmbeddingConfigurationService::class), $config,
+		);
+
+		foreach ([
+			'' => 48000, '96000' => 96000, ' 120000 ' => 120000, '100' => 12000, '9999999' => 480000,
+			'-5' => 48000, '48k' => 48000, '1e5' => 48000, '12345678901' => 48000,
+		] as $stored => $expected) {
+			$value = (string)$stored;
+			$this->assertSame($expected, $service->getAgentReadOutputBudget(), 'agent_read_budget_chars = ' . var_export($value, true));
+		}
+
+		$withoutAppConfig = new SettingsService(
+			$this->createMock(SettingsMapper::class), $this->createMock(CredentialService::class),
+			$this->createMock(TalkBotRegistrationService::class), $this->createMock(LoggerInterface::class),
+			$this->createMock(\OCA\EducAI\Service\EmbeddingConfigurationService::class),
+		);
+		$this->assertSame(\OCA\EducAI\Service\AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET, $withoutAppConfig->getAgentReadOutputBudget());
+	}
 }

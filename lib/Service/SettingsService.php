@@ -442,6 +442,21 @@ class SettingsService {
 		return $updatedSettings;
 	}
 
+	/**
+	 * Characters of wiki pages and uploaded documents one request may read (see AgentExecutor).
+	 *
+	 * The default fits models with a small context window. Administrators of larger models raise it with
+	 * `occ config:app:set educai agent_read_budget_chars --value=<characters>`.
+	 */
+	public function getAgentReadOutputBudget(): int {
+		$value = trim((string)($this->config?->getAppValue(self::APP_ID, 'agent_read_budget_chars', '') ?? ''));
+		if (preg_match('/^[0-9]{1,9}$/D', $value) !== 1) {
+			return AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET;
+		}
+
+		return max(AgentExecutor::MIN_READ_OUTPUT_BUDGET, min(AgentExecutor::MAX_READ_OUTPUT_BUDGET, (int)$value));
+	}
+
 	public function getDefaultTemperature(): float {
 		return $this->sanitizeTemperatureForRuntime(
 			$this->mapper->getSettings()->getDefaultTemperature(),
