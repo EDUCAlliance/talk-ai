@@ -4,6 +4,23 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 ## [Unreleased]
 
+Bots finish work on long documents and wiki pages instead of failing. No database change, and no setting has to be changed.
+
+### Added
+
+- A bot can read a file that was put into the chat from start to end. Until now it could only search uploaded files, so "improve this file" or "summarise the whole document" made it search again and again until the request was stopped. The capability "Read documents in chat" now includes the tool `room_read_document` next to the search: every bot with that capability has it from its next message, nothing has to be switched on. It reads the text that was indexed for the search.
+- Administrators of models with a large context window can raise how much text one request may read: `occ config:app:set educai agent_read_budget_chars --value=120000` (12,000 to 480,000 characters, default 48,000).
+
+### Changed
+
+- Wiki pages are read in pieces of up to 16,000 characters instead of 3,000. One request reads up to 48,000 characters of wiki pages and uploaded documents. That is as much as twelve steps could deliver before, but it now takes three, which leaves steps for the answer. When that amount is used up, the bot answers with what it has read and names the page or document and the position to continue from. A passage the model asks for twice in one request is sent once.
+- The last of the twelve steps of a request is kept for the answer. A request that needs more steps now ends with an answer that says what is done and what is missing, followed by a note that the step limit was reached. The note and the answer are part of the conversation, so "continue" picks up from there. The same answer step follows when a request reaches its 24 tool calls or repeats a tool call without progress; the tool calls of that step are not executed.
+
+### Fixed
+
+- A request that ran out of steps no longer answers "Sorry, I'm having trouble connecting to the AI service right now". If no answer could be written at all, the bot says that the request needed more steps than one request allows, or that it took too long. The connection message is left for a provider that really cannot be reached.
+- Documents uploaded from now on record where each indexed piece starts, so a document is read back exactly as it was converted. Documents indexed before are put together from the overlap of their pieces.
+
 ## 3.0.2 – 2026-11-11
 
 Two fixes for document conversion with Docling. No database change.
