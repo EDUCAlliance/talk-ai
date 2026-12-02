@@ -38,6 +38,7 @@ Where the sequence stops tells you what failed:
 |---|---|
 | Nothing at all | Bot not activated in the room, wrong webhook URL, or network issue |
 | "Invalid webhook signature" | Webhook secret in settings ≠ secret used in `talk:bot:install` |
+| "Ignoring Talk system event" | Nothing failed: Talk reported an event of the conversation and not a message (see [Payload Reference](#payload-reference)) |
 | "No bot mention found" | Typo or case mismatch in the @mention name, or the bot doesn't exist |
 | "Failed to get LLM response" | Wrong endpoint/key/model, or no network route to the provider |
 | "Failed to send reply to Talk" | Talk API issue or invalid room token |
@@ -93,6 +94,18 @@ Room token:    $payload['target']['id']
 User ID:       $payload['actor']['id']
 Message ID:    $payload['object']['id']       → string in the payload, used as int
 ```
+
+Talk sends a bot more than the messages people write. Talk AI answers written messages and shared files and ignores everything else:
+
+| `type` | `object.name` | What it is | Talk AI |
+|---|---|---|---|
+| `Create` | `message` | A written message | Answers |
+| `Activity` | `message` (empty on Talk 22), with a parameter of type `file` | A shared file, with or without a caption | Answers |
+| `Activity` | `message` (empty on Talk 22), without a file | A poll, a location or another shared object; its text is the placeholder `{object}` | Ignores |
+| `Activity` | An identifier such as `description_set`, `conversation_renamed`, `user_added`, `message_edited`, `call_started` | A system message of the conversation | Ignores |
+| `Like`, `Undo`, `Join`, `Leave` | | A reaction, or the bot was added to or removed from a conversation. Talk sends these only to bots that asked for them, which Talk AI does not | Ignores |
+
+An ignored event is logged at info level as "Ignoring Talk system event", with its type and `object.name`.
 
 Replies back to Talk are signed with:
 
