@@ -927,6 +927,8 @@ class TalkHandlerTest extends TestCase {
 			'an event that names a file' => ['Activity', 'recording_stored', 'The recording is available: {file}', $recording],
 			'poll created' => ['Activity', 'message', '{object}', $poll],
 			'location shared on Talk 22' => ['Activity', '', '{object}', $location],
+			'shared file that is no longer available' => ['Activity', 'message', '*{actor} shared a file which is no longer available*'],
+			'file identifier without a file' => ['Activity', 'file_shared', '{file}'],
 			'reaction added to a written message' => ['Like', '', 'What are the opening hours?'],
 			'reaction removed from a written message' => ['Undo', 'message', 'What are the opening hours?'],
 			'bot added to a conversation called message' => ['Join', 'message', ''],
@@ -957,6 +959,7 @@ class TalkHandlerTest extends TestCase {
 	/** @return array<string,array{0:?string,1:?string,2?:array<string,mixed>}> */
 	public static function talkMessages(): array {
 		$file = ['file' => ['type' => 'file', 'id' => '42', 'name' => 'hours.md', 'mimetype' => 'text/markdown']];
+		$voice = ['file' => ['type' => 'file', 'id' => '43', 'name' => 'Talk recording.mp3', 'mimetype' => 'audio/mpeg']];
 		$mention = ['mention-user1' => ['type' => 'user', 'id' => 'bob', 'name' => 'Bob']];
 
 		return [
@@ -965,6 +968,7 @@ class TalkHandlerTest extends TestCase {
 			'shared file since Talk 23' => ['Activity', 'message', $file],
 			'shared file on Talk 22' => ['Activity', '', $file],
 			'shared file with a mention in its caption' => ['Activity', 'message', $mention + $file],
+			'voice message' => ['Activity', 'file_shared', $voice],
 			'payload that names neither a type nor an object' => [null, null],
 			'payload without a type' => [null, 'message'],
 		];

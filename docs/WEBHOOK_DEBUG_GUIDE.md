@@ -101,6 +101,7 @@ Talk sends a bot more than the messages people write. Talk AI answers written me
 |---|---|---|---|
 | `Create` | `message` | A written message | Answers |
 | `Activity` | `message` (empty on Talk 22), with a parameter of type `file` | A shared file, with or without a caption | Answers |
+| `Activity` | `file_shared`, with a parameter of type `file` | A voice message or a shared recording | Answers |
 | `Activity` | `message` (empty on Talk 22), without a file | A poll, a location or another shared object; its text is the placeholder `{object}` | Ignores |
 | `Activity` | An identifier such as `description_set`, `conversation_renamed`, `user_added`, `message_edited`, `call_started` | A system message of the conversation | Ignores |
 | `Like`, `Undo`, `Join`, `Leave` | | A reaction, or the bot was added to or removed from a conversation. Talk sends these only to bots that asked for them, which Talk AI does not | Ignores |

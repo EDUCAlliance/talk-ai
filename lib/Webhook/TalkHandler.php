@@ -45,10 +45,12 @@ class TalkHandler {
 	private const TALK_MESSAGE_TYPES = ['Create', 'Activity'];
 	/**
 	 * `object.name` of a message somebody wrote or shared. Any other name is the identifier of a system message
-	 * of Talk, such as "description_set", "user_added" or "call_started". Talk 22 sent a shared file with an
-	 * empty name; since Talk 23 it is "message".
+	 * of Talk, such as "description_set", "user_added" or "call_started".
+	 *
+	 * A shared file has three names. Talk 22 sent it with an empty name, since Talk 23 it is "message", and a
+	 * voice message or a shared recording keeps the identifier "file_shared" in every version.
 	 */
-	private const TALK_MESSAGE_OBJECT_NAMES = ['message', ''];
+	private const TALK_MESSAGE_OBJECT_NAMES = ['message', '', 'file_shared'];
 	private const STREAM_MISMATCH_TRACE_SUMMARY = 'Streamed response differed from terminal content';
 
 	private BotService $botService;
@@ -336,8 +338,9 @@ class TalkHandler {
 			return false;
 		}
 
-		// Talk sends a poll, a location and other shared objects the way it sends a shared file. Their text is
-		// the placeholder "{object}": nothing a bot could read.
+		// Of what Talk sends as "Activity", only a shared file is a message. A poll, a location and other shared
+		// objects come under the same name as a file, with the placeholder "{object}" as their text: nothing a
+		// bot could read.
 		return $type !== 'Activity' || $this->sharesFile($payload);
 	}
 
