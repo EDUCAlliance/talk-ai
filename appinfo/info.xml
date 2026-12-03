@@ -66,6 +66,7 @@ Funded by the European Union. Views and opinions expressed are however those of 
 		</install>
 		<post-migration>
 			<step>OCA\EducAI\Migration\RepairTalkWebhookUrl</step>
+			<step>OCA\EducAI\Migration\SyncBrandedMenuName</step>
 		</post-migration>
 	</repair-steps>
 </info>

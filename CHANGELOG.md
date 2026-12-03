@@ -8,6 +8,7 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 - Talk AI no longer appears in the app menu of users outside the groups it is limited to. Since Nextcloud 34 an app that is limited to groups starts for every user, and Talk AI added its menu entry without checking access. Those users saw the entry, with a broken icon when a custom icon is uploaded, and got "App is not enabled" when they opened it.
 - The app menu shows the display name and icon of the branding on Nextcloud 35 as well, also in the desktop and mobile clients. Nextcloud 35 replaced them with the name and icon from the app's package metadata.
+- Custom menu (`side_menu`) shows the display name of the branding. `educai:branding:set` and `reset` now also write the app setting Custom menu reads, and the upgrade copies a name that was set before.
 
 ## 3.0.2 – 2026-11-11
 
