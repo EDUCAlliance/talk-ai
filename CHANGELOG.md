@@ -4,6 +4,10 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 ## [Unreleased]
 
+### Fixed
+
+- Bots no longer answer the events of a conversation. Talk reports to a bot when somebody sets the description, renames the conversation, adds or removes a participant, changes a setting, edits or deletes a message or starts a call. Talk AI took each of these as a message from that person, except for a new thread: a bot that answers every message replied to "set the description", and a bot that answers its mention replied when a conversation was renamed to a name with that mention in it. A new poll and a shared location were answered the same way. Now only written messages and shared files reach a bot.
+
 ## 3.0.2 – 2026-11-11
 
 Two fixes for document conversion with Docling. No database change.

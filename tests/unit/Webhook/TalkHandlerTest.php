@@ -883,28 +883,135 @@ class TalkHandlerTest extends TestCase {
 		$this->assertSame(0, $this->invokePrivateMethod($handler, 'resolveStreamingReplyTarget', [false, 100, null]));
 	}
 
-	public function testHandleIncomingIgnoresThreadCreatedSystemEvent(): void {
+	/**
+	 * @param array<string,mixed> $parameters
+	 */
+	#[DataProvider('talkEvents')]
+	public function testEventsOfAConversationAreNotTakenAsMessages(string $type, string $objectName, string $text, array $parameters = []): void {
+		$parser = $this->createMock(TalkMessageParser::class);
+		$parser->expects($this->never())->method('parse');
+		$bots = $this->createMock(BotService::class);
+		$bots->expects($this->never())->method('processMessage');
+		$ignored = [];
+		$logger = $this->createMock(LoggerInterface::class);
+		$logger->method('info')->willReturnCallback(
+			static function (string $message, array $context = []) use (&$ignored): void {
+				if ($message === 'Ignoring Talk system event') {
+					$ignored[] = $context;
+				}
+			}
+		);
+
+		$this->deliverWebhook($this->talkPayload($type, $objectName, $text, $parameters), $parser, $bots, $logger);
+
+		$this->assertSame([['type' => $type, 'object_name' => $objectName, 'object_id' => '1399']], $ignored);
+	}
+
+	/** @return array<string,array{0:string,1:string,2:string,3?:array<string,mixed>}> */
+	public static function talkEvents(): array {
+		$poll = ['object' => ['type' => 'talk-poll', 'id' => '7', 'name' => 'Where do we meet?']];
+		$location = ['object' => ['type' => 'geo-location', 'id' => 'geo:52.4009,13.0591', 'name' => 'Meeting point']];
+		$recording = ['file' => ['type' => 'file', 'id' => '42', 'name' => 'Recording.webm', 'mimetype' => 'video/webm']];
+
+		return [
+			'description set' => ['Activity', 'description_set', '{actor} set the description'],
+			'description removed' => ['Activity', 'description_removed', '{actor} removed the description'],
+			'conversation renamed to the mention of a bot' => ['Activity', 'conversation_renamed', '{actor} renamed the conversation from "Team" to "Ask @studybot"'],
+			'participant added' => ['Activity', 'user_added', '{actor} added {user}'],
+			'message edited' => ['Activity', 'message_edited', '{actor} edited a message'],
+			'message deleted' => ['Activity', 'message_deleted', 'Message deleted by author'],
+			'call started' => ['Activity', 'call_started', '{actor} started a call'],
+			'thread created' => ['Activity', 'thread_created', '{actor} created thread {title}'],
+			'history cleared' => ['Activity', 'history_cleared', '{actor} cleared the history of the conversation'],
+			'an event of a later Talk version' => ['Activity', 'something_new_in_talk', '{actor} did something new'],
+			'an event that names a file' => ['Activity', 'recording_stored', 'The recording is available: {file}', $recording],
+			'poll created' => ['Activity', 'message', '{object}', $poll],
+			'location shared on Talk 22' => ['Activity', '', '{object}', $location],
+			'shared file that is no longer available' => ['Activity', 'message', '*{actor} shared a file which is no longer available*'],
+			'file identifier without a file' => ['Activity', 'file_shared', '{file}'],
+			'reaction added to a written message' => ['Like', '', 'What are the opening hours?'],
+			'reaction removed from a written message' => ['Undo', 'message', 'What are the opening hours?'],
+			'bot added to a conversation called message' => ['Join', 'message', ''],
+			'bot removed from a conversation' => ['Leave', 'Team room', ''],
+		];
+	}
+
+	/**
+	 * @param array<string,mixed> $parameters
+	 */
+	#[DataProvider('talkMessages')]
+	public function testWrittenMessagesAndSharedFilesAreTakenAsMessages(?string $type, ?string $objectName, array $parameters = []): void {
+		$parser = $this->createMock(TalkMessageParser::class);
+		// Without a conversation the handler stops right after parsing: enough to see that it got that far.
+		$parser->expects($this->once())->method('parse')
+			->willReturn(new IncomingTalkMessage('What are the opening hours?', '', '', 'users/admin', 1399));
+		$logger = $this->createMock(LoggerInterface::class);
+		$logger->expects($this->once())->method('warning')->with('Missing required fields in webhook payload', $this->anything());
+
+		$this->deliverWebhook(
+			$this->talkPayload($type, $objectName, 'What are the opening hours?', $parameters),
+			$parser,
+			$this->createMock(BotService::class),
+			$logger,
+		);
+	}
+
+	/** @return array<string,array{0:?string,1:?string,2?:array<string,mixed>}> */
+	public static function talkMessages(): array {
+		$file = ['file' => ['type' => 'file', 'id' => '42', 'name' => 'hours.md', 'mimetype' => 'text/markdown']];
+		$voice = ['file' => ['type' => 'file', 'id' => '43', 'name' => 'Talk recording.mp3', 'mimetype' => 'audio/mpeg']];
+		$mention = ['mention-user1' => ['type' => 'user', 'id' => 'bob', 'name' => 'Bob']];
+
+		return [
+			'written message' => ['Create', 'message'],
+			'written message with a mention' => ['Create', 'message', $mention],
+			'shared file since Talk 23' => ['Activity', 'message', $file],
+			'shared file on Talk 22' => ['Activity', '', $file],
+			'shared file with a mention in its caption' => ['Activity', 'message', $mention + $file],
+			'voice message' => ['Activity', 'file_shared', $voice],
+			'payload that names neither a type nor an object' => [null, null],
+			'payload without a type' => [null, 'message'],
+		];
+	}
+
+	/**
+	 * @param array<string,mixed> $parameters
+	 * @return array<string,mixed> A webhook body as Talk builds it (see docs/bots.md of Talk)
+	 */
+	private function talkPayload(?string $type, ?string $objectName, string $text, array $parameters = []): array {
+		$payload = [
+			'actor' => ['type' => 'Person', 'id' => 'users/admin', 'name' => 'Ada'],
+			'object' => [
+				'type' => 'Note',
+				'id' => '1399',
+				'content' => json_encode(['message' => $text, 'parameters' => $parameters], JSON_THROW_ON_ERROR),
+				'mediaType' => 'text/markdown',
+			],
+			'target' => ['type' => 'Collection', 'id' => 'h2snwe6a', 'name' => 'Team'],
+		];
+		if ($type !== null) {
+			$payload = ['type' => $type] + $payload;
+		}
+		if ($objectName !== null) {
+			$payload['object']['name'] = $objectName;
+		}
+
+		return $payload;
+	}
+
+	/**
+	 * @param array<string,mixed> $payload
+	 */
+	private function deliverWebhook(array $payload, TalkMessageParser $parser, BotService $bots, LoggerInterface $logger): void {
 		$secret = 'test-webhook-secret';
 		$settingsService = $this->createMock(SettingsService::class);
 		$settingsService->method('getWebhookSecret')->willReturn($secret);
-
-		$parser = $this->createMock(TalkMessageParser::class);
-		$parser->expects($this->never())->method('parse');
-
-		$handler = $this->createTalkHandler(settingsService: $settingsService, talkMessageParser: $parser);
-		$payload = [
-			'type' => 'Activity',
-			'actor' => ['id' => 'users/admin'],
-			'object' => [
-				'id' => '1399',
-				'name' => 'thread_created',
-				'content' => json_encode([
-					'message' => '{actor} created thread {title}',
-					'parameters' => [],
-				], JSON_THROW_ON_ERROR),
-			],
-			'target' => ['id' => 'h2snwe6a'],
-		];
+		$handler = $this->createTalkHandler(
+			botService: $bots,
+			settingsService: $settingsService,
+			talkMessageParser: $parser,
+			logger: $logger,
+		);
 
 		$body = json_encode($payload, JSON_THROW_ON_ERROR);
 		$random = 'random-nonce-1234567890';

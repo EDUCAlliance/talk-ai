@@ -110,7 +110,7 @@ try {
 	$chatRoom->setUpdatedAt(time());
 	$get(ChatRoomMapper::class)->insert($chatRoom);
 	$payload = static function (string $message) use ($uid, $room, $mention): array {
-		return ['type' => 'Create', 'actor' => ['id' => $uid, 'type' => 'Person'], 'object' => ['id' => 0, 'name' => 'chat', 'content' => json_encode(['message' => '@' . $mention . ' ' . $message], JSON_THROW_ON_ERROR)], 'target' => ['id' => $room, 'type' => 'Collection']];
+		return ['type' => 'Create', 'actor' => ['id' => $uid, 'type' => 'Person'], 'object' => ['id' => 0, 'name' => 'message', 'content' => json_encode(['message' => '@' . $mention . ' ' . $message], JSON_THROW_ON_ERROR)], 'target' => ['id' => $room, 'type' => 'Collection']];
 	};
 	$encode = static fn (array $value): string => json_encode($value, JSON_THROW_ON_ERROR);
 	$probe = static function (string $label, string $body, array $options = [], bool $validSignature = true, bool $keepHistory = false, bool $chunked = false, bool $includeSignature = true) use ($fixture, $http, $db, $base, $roomId, $bot, $settingsService, $conversations, &$commentIds, &$metrics): array {
@@ -158,7 +158,7 @@ try {
 	$r = $probe('chunked body without Content-Length', $body . str_repeat(' ', 1048577 - strlen($body)), [], true, false, true);
 	$check($r['status'] === 413 && $r['requests'] === [] && $r['comments'] === [] && $r['history'] === [], 'Oversized chunked request is bounded even without Content-Length');
 	$quoted = $payload(str_repeat('🧪', 32000 - mb_strlen('@' . $mention . ' ', 'UTF-8')));
-	$quoted['object']['inReplyTo'] = ['object' => ['id' => 0, 'name' => 'chat', 'content' => json_encode(['message' => str_repeat('🧪', 32000)], JSON_THROW_ON_ERROR)]];
+	$quoted['object']['inReplyTo'] = ['object' => ['id' => 0, 'name' => 'message', 'content' => json_encode(['message' => str_repeat('🧪', 32000)], JSON_THROW_ON_ERROR)]];
 	$quotedBody = $encode($quoted);
 	$r = $probe('32000 Unicode current + quoted parent', $quotedBody, ['max_chars' => 100000]);
 	$check(strlen($quotedBody) < 1048576 && $r['status'] === 200 && count($r['requests']) === 1 && count($r['comments']) === 1, 'Two maximum-length Unicode Talk messages fit even with both JSON escaping layers');

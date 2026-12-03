@@ -37,9 +37,20 @@ class TalkHandler {
 	/** @var array<string, true> Chunks whose dispatch could not be confirmed in this request. */
 	private array $unconfirmedTalkChunks = [];
 
-	private const IGNORED_TALK_SYSTEM_EVENT_NAMES = [
-		'thread_created',
-	];
+	/**
+	 * Webhook types that can carry a message. Talk sends a written message as "Create". A shared file is sent
+	 * like a system message, as "Activity". Reactions ("Like", "Undo") and a bot that was added to or removed
+	 * from a conversation ("Join", "Leave") are no messages.
+	 */
+	private const TALK_MESSAGE_TYPES = ['Create', 'Activity'];
+	/**
+	 * `object.name` of a message somebody wrote or shared. Any other name is the identifier of a system message
+	 * of Talk, such as "description_set", "user_added" or "call_started".
+	 *
+	 * A shared file has three names. Talk 22 sent it with an empty name, since Talk 23 it is "message", and a
+	 * voice message or a shared recording keeps the identifier "file_shared" in every version.
+	 */
+	private const TALK_MESSAGE_OBJECT_NAMES = ['message', '', 'file_shared'];
 	private const STREAM_MISMATCH_TRACE_SUMMARY = 'Streamed response differed from terminal content';
 
 	private BotService $botService;
@@ -114,9 +125,11 @@ class TalkHandler {
 			'actor' => $payload['actor']['id'] ?? 'unknown',
 		]);
 
-		if ($this->isIgnoredTalkSystemEvent($payload)) {
+		if (!$this->isTalkMessage($payload)) {
+			// Nobody wrote this: a bot that answered it would answer "Ada set the description".
 			$this->logger->info('Ignoring Talk system event', [
-				'object_name' => $payload['object']['name'] ?? '',
+				'type' => is_string($payload['type'] ?? null) ? $payload['type'] : '',
+				'object_name' => is_string($payload['object']['name'] ?? null) ? $payload['object']['name'] : '',
 				'object_id' => $payload['object']['id'] ?? '',
 			]);
 			return;
@@ -305,15 +318,54 @@ class TalkHandler {
 	}
 
 	/**
+	 * Whether a webhook carries a message that somebody wrote, or a file that somebody shared, and not one of
+	 * the events Talk reports to its bots as well: a changed description, a renamed conversation, an added
+	 * participant, an edited or deleted message, a call, a poll, and whatever a later Talk version adds.
+	 *
+	 * The answer comes from what Talk says about the payload, not from a list of event names. A payload that
+	 * names neither a type nor an object is taken as a message, as before.
+	 *
 	 * @param array<string,mixed> $payload
 	 */
-	private function isIgnoredTalkSystemEvent(array $payload): bool {
-		$objectName = $payload['object']['name'] ?? '';
-		if (!is_string($objectName)) {
+	private function isTalkMessage(array $payload): bool {
+		$type = $payload['type'] ?? null;
+		if (is_string($type) && $type !== '' && !in_array($type, self::TALK_MESSAGE_TYPES, true)) {
 			return false;
 		}
 
-		return in_array($objectName, self::IGNORED_TALK_SYSTEM_EVENT_NAMES, true);
+		$objectName = $payload['object']['name'] ?? '';
+		if (is_string($objectName) && !in_array($objectName, self::TALK_MESSAGE_OBJECT_NAMES, true)) {
+			return false;
+		}
+
+		// Of what Talk sends as "Activity", only a shared file is a message. A poll, a location and other shared
+		// objects come under the same name as a file, with the placeholder "{object}" as their text: nothing a
+		// bot could read.
+		return $type !== 'Activity' || $this->sharesFile($payload);
+	}
+
+	/**
+	 * Whether the message of a webhook has a file among its parameters.
+	 *
+	 * @param array<string,mixed> $payload
+	 */
+	private function sharesFile(array $payload): bool {
+		$content = $payload['object']['content'] ?? null;
+		if (is_string($content)) {
+			$content = json_decode($content, true);
+		}
+		$parameters = is_array($content) ? ($content['parameters'] ?? null) : null;
+		if (!is_array($parameters)) {
+			return false;
+		}
+
+		foreach ($parameters as $parameter) {
+			if (is_array($parameter) && ($parameter['type'] ?? null) === 'file') {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
