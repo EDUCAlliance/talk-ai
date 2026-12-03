@@ -38,16 +38,6 @@ Funded by the European Union. Views and opinions expressed are however those of 
 	<dependencies>
 		<nextcloud min-version="32" max-version="35"/>
 	</dependencies>
-	<navigations>
-		<navigation>
-			<id>educai</id>
-			<name>Talk AI</name>
-			<route>educai.page.index</route>
-			<icon>app.svg</icon>
-			<type>link</type>
-		</navigation>
-	</navigations>
-
 	<settings>
 		<personal>OCA\EducAI\Settings\PersonalSettings</personal>
 		<personal-section>OCA\EducAI\Settings\PersonalSection</personal-section>
