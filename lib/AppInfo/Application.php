@@ -80,6 +80,7 @@ use OCA\EducAI\Webhook\TalkAttachmentNormalizer;
 use OCA\EducAI\Webhook\TalkHandler;
 use OCA\EducAI\Webhook\TalkMessageParser;
 use OCP\App\Events\AppEnableEvent;
+use OCP\App\IAppManager;
 use OCP\AppFramework\App;
 use OCP\AppFramework\Bootstrap\IBootContext;
 use OCP\AppFramework\Bootstrap\IBootstrap;
@@ -741,7 +742,13 @@ class Application extends App implements IBootstrap {
 			$initialState->provideLazyInitialState('branding', static fn (): array => $brandingService->getPublicState());
 		});
 
-		$context->injectFn(function (INavigationManager $navigationManager, IURLGenerator $urlGenerator, IL10N $l10n, AppIconService $appIconService, BrandingService $brandingService): void {
+		$context->injectFn(function (INavigationManager $navigationManager, IAppManager $appManager, IURLGenerator $urlGenerator, IL10N $l10n, AppIconService $appIconService, BrandingService $brandingService): void {
+			// Since Nextcloud 34 an app that is limited to groups is booted for every user. Nextcloud
+			// filters the entry from appinfo/info.xml; this one has to check access itself.
+			if (!$appManager->isEnabledForUser(self::APP_ID)) {
+				return;
+			}
+
 			$navigationManager->add(static function () use ($urlGenerator, $l10n, $appIconService, $brandingService): array {
 				return [
 					'id' => self::APP_ID,
