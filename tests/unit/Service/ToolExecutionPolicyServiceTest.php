@@ -22,6 +22,18 @@ class ToolExecutionPolicyServiceTest extends TestCase {
 		]));
 	}
 
+	public function testBuiltInReadsOfADocumentAreReadOnly(): void {
+		$service = new ToolExecutionPolicyService();
+
+		foreach ([BuiltInToolProvider::TOOL_WIKI_READ_PAGE, BuiltInToolProvider::TOOL_ROOM_READ] as $name) {
+			$policy = $service->builtInPolicy($name);
+
+			$this->assertSame(ToolExecutionPolicyService::KIND_READ, $policy['kind'], $name);
+			$this->assertTrue($policy['read_only'], $name);
+			$this->assertSame(ToolExecutionPolicyService::GENERAL_TOOL_LOOP_THRESHOLD, $policy['loop_threshold'], $name);
+		}
+	}
+
 	public function testBuiltInWikiWriteGetsMutatingLoopPolicy(): void {
 		$service = new ToolExecutionPolicyService();
 

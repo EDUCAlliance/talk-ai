@@ -764,7 +764,7 @@ class SettingsController extends Controller {
 				},
 				onIncomplete: static function (string $reason) use (&$traceStatus, &$traceErrorSummary): void {
 					$traceStatus = 'incomplete';
-					$traceErrorSummary = 'Output limit reached (' . $reason . ')';
+					$traceErrorSummary = ($reason === 'length' ? 'Output limit reached (' : 'Step limit reached (') . $reason . ')';
 				}
 			);
 			if ($executionFailed) {

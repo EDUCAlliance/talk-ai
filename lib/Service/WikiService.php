@@ -29,8 +29,9 @@ class WikiService {
 	/** Path of a Collectives page, relative to this Nextcloud installation. */
 	private const COLLECTIVES_URL_PATTERN = '#^(?:/index\.php)?/apps/collectives/([^/?\#\s]+)/?([^?\#\s]*)$#';
 	private const MAX_REPORTED_BROKEN_LINKS = 20;
-	private const DEFAULT_READ_LIMIT = 3000;
-	private const MAX_READ_LIMIT = 3500;
+	/** The agent passes the characters one read may still use; without it a read is one default page. */
+	private const DEFAULT_READ_LIMIT = AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT;
+	private const MAX_READ_LIMIT = AgentExecutor::MAX_READ_OUTPUT_LIMIT;
 	private const ALLOWED_EXTENSIONS = ['md', 'txt', 'json'];
 	/** Collectives stores the content of a page with subpages as <page>/Readme.md. */
 	private const COLLECTIVE_PARENT_PAGE = 'Readme.md';

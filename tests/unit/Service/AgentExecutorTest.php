@@ -866,16 +866,81 @@ class AgentExecutorTest extends TestCase {
 				$this->toolCall('one', 'search_one', '{"query":"one"}'),
 				$this->toolCall('two', 'search_two', '{"query":"two"}'),
 			], 'tool_calls'),
-		]);
+			$this->turn('Nothing could be searched.', [], 'stop'),
+		], function (int $index, array $messages, array $knownToolNames, array $options, string $systemPrompt): void {
+			if ($index === 0) {
+				return;
+			}
+			// The turn after the limit is the answer turn, long before the last allowed turn.
+			$this->assertSame('none', $options['tool_choice']);
+			$this->assertStringContainsString('Last Step Of This Request', $systemPrompt);
+			$refused = array_slice($messages, -2);
+			$this->assertSame(['tool', 'tool'], array_column($refused, 'role'));
+			$this->assertSame(['one', 'two'], array_column($refused, 'tool_call_id'), 'Every call of the turn gets its result');
+			$this->assertStringContainsString('"code":"tool_call_limit_reached"', $refused[0]['content']);
+			$this->assertStringContainsString('Not executed: this request has used all its tool calls.', $refused[1]['content']);
+			$this->assertStringEndsWith('Reply to the user in plain text now.]', $refused[1]['content']);
+		});
 		$result = $executor->run(
 			'system',
 			[['role' => 'user', 'content' => 'Question']],
 			[],
 			$this->builtInOptions(['search_one', 'search_two']) + ['max_tool_calls' => 1]
 		);
-		$this->assertSame('budget_exhausted', $result['status']);
+		$this->assertSame('incomplete', $result['status']);
 		$this->assertSame('max_tool_calls', $result['terminalReason']);
-		$this->assertSame([], $result['toolInvocations']);
+		$this->assertSame('Nothing could be searched.', $result['content']);
+		$this->assertSame(['error', 'error'], array_column($result['toolInvocations'], 'status'));
+		$this->assertSame(2, $result['logicalTurns']);
+	}
+
+	#[DataProvider('toolLimitsWithoutAnAnswer')]
+	public function testToolCallBudgetWithoutAnAnswerStopsBeforeAnySideEffect(int $maxTurns, bool $callsAgain, int $expectedTurns): void {
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+		$toolProvider->expects($this->never())->method('executeTool');
+		$batch = $this->turn('', [
+			$this->toolCall('one', 'search_test', '{"query":"one"}'),
+			$this->toolCall('two', 'search_test', '{"query":"two"}'),
+		], 'tool_calls');
+		$this->expectSyncTurns($llmClient, array_slice([$batch, $callsAgain ? $batch : $this->turn('', [], 'stop')], 0, $expectedTurns));
+
+		$result = $executor->run(
+			'system',
+			[['role' => 'user', 'content' => 'Question']],
+			[],
+			$this->builtInOptions(['search_test']) + ['max_tool_calls' => 1, 'max_turns' => $maxTurns]
+		);
+
+		$this->assertSame('budget_exhausted', $result['status']);
+		$this->assertSame('max_tool_calls', $result['terminalReason'], 'The limit that ended the tool use names the stop');
+		$this->assertSame('', $result['content']);
+		$this->assertSame($expectedTurns, $result['logicalTurns']);
+	}
+
+	public function testToolCallBudgetWithoutAnyToolStopsAtOnce(): void {
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([]);
+		$toolProvider->expects($this->never())->method('executeTool');
+		$this->expectSyncTurns($llmClient, [
+			$this->turn('', [
+				$this->toolCall('one', 'made_up', '{}'),
+				$this->toolCall('two', 'made_up', '{}'),
+			], 'tool_calls'),
+		]);
+
+		$result = $executor->run('system', [['role' => 'user', 'content' => 'Question']], [], $this->builtInOptions([]) + ['max_tool_calls' => 1]);
+
+		$this->assertSame('budget_exhausted', $result['status'], 'Without tools there is no answer turn to ask for');
+		$this->assertSame('max_tool_calls', $result['terminalReason']);
+		$this->assertSame(1, $result['logicalTurns']);
+	}
+
+	/** @return array<string,array{int,bool,int}> */
+	public static function toolLimitsWithoutAnAnswer(): array {
+		return [
+			'the model calls tools again on the answer turn' => [12, true, 2],
+			'the model writes nothing on the answer turn' => [12, false, 2],
+			'no turn is left for an answer' => [1, false, 1],
+		];
 	}
 
 	public function testFourEffectivelyIdenticalMutatingCallsInOneBatchStopBeforeAnySideEffect(): void {
@@ -908,7 +973,15 @@ class AgentExecutorTest extends TestCase {
 				], JSON_THROW_ON_ERROR)
 			);
 		}
-		$this->expectSyncTurns($llmClient, [$this->turn('', $calls, 'tool_calls')]);
+		$this->expectSyncTurns($llmClient, [
+			$this->turn('', $calls, 'tool_calls'),
+			$this->turn('The page was not written.', [], 'stop'),
+		], function (int $index, array $messages, array $knownToolNames, array $options): void {
+			if ($index === 1) {
+				$this->assertSame('none', $options['tool_choice']);
+				$this->assertStringContainsString('"code":"repeated_tool_call"', $messages[count($messages) - 1]['content']);
+			}
+		});
 
 		$result = $executor->run(
 			'system',
@@ -917,11 +990,12 @@ class AgentExecutorTest extends TestCase {
 			$this->builtInOptions([$toolName])
 		);
 
-		$this->assertSame('budget_exhausted', $result['status']);
+		$this->assertSame('incomplete', $result['status']);
 		$this->assertSame('repetition_limit', $result['terminalReason']);
-		$this->assertSame([], $result['toolInvocations']);
-		$this->assertSame(1, $result['logicalTurns']);
-		$this->assertCount(2, $result['messages']);
+		$this->assertSame('The page was not written.', $result['content']);
+		$this->assertSame(['error', 'error', 'error', 'error'], array_column($result['toolInvocations'], 'status'), 'None of the calls ran');
+		$this->assertSame(2, $result['logicalTurns']);
+		$this->assertCount(7, $result['messages'], 'Question, the refused calls with one result each, and the answer');
 	}
 
 	public function testOrdinaryJsonAndXmlAssistantProseRemainExactText(): void {
@@ -957,6 +1031,7 @@ class AgentExecutorTest extends TestCase {
 			$this->turn('', [$this->toolCall('write-2', $toolName, '{}')], 'tool_calls'),
 			$this->turn('', [$this->toolCall('write-3', $toolName, '{}')], 'tool_calls'),
 			$this->turn('', [$this->toolCall('write-4', $toolName, '{}')], 'tool_calls'),
+			$this->turn('Written three times.', [], 'stop'),
 		]);
 
 		$result = $executor->run(
@@ -966,12 +1041,13 @@ class AgentExecutorTest extends TestCase {
 			$this->builtInOptions([$toolName])
 		);
 
-		$this->assertSame('budget_exhausted', $result['status']);
+		$this->assertSame('incomplete', $result['status']);
 		$this->assertSame('repetition_limit', $result['terminalReason']);
-		$this->assertSame(4, $result['logicalTurns']);
-		$this->assertSame(4, $result['providerAttempts']);
-		$this->assertCount(3, $result['toolInvocations']);
-		$this->assertSame(['write-1', 'write-2', 'write-3'], array_column($result['toolInvocations'], 'toolCallId'));
+		$this->assertSame('Written three times.', $result['content']);
+		$this->assertSame(5, $result['logicalTurns']);
+		$this->assertSame(5, $result['providerAttempts'], 'One turn follows the refused call: the answer');
+		$this->assertSame(['write-1', 'write-2', 'write-3', 'write-4'], array_column($result['toolInvocations'], 'toolCallId'));
+		$this->assertSame(['ok', 'ok', 'ok', 'error'], array_column($result['toolInvocations'], 'status'));
 	}
 
 	public function testProviderAttemptBudgetExceptionReturnsTypedBudgetResult(): void {
@@ -1739,10 +1815,11 @@ class AgentExecutorTest extends TestCase {
 		foreach ([false, true] as $oversizedMetadata) {
 			$name = BuiltInToolProvider::TOOL_WIKI_READ_PAGE;
 			[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->toolDefinition($name)]);
+			$limit = AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT;
 			$page = [
-				'success' => true, 'action' => 'read', 'path' => $oversizedMetadata ? str_repeat('x', 4100) : 'test.md',
-				'offset' => 100, 'total_length' => 3100, 'returned_length' => 3000,
-				'has_more' => false, 'next_offset' => null, 'content' => str_repeat('"', 3000),
+				'success' => true, 'action' => 'read', 'path' => $oversizedMetadata ? str_repeat('x', $limit + 100) : 'test.md',
+				'offset' => 100, 'total_length' => 12100, 'returned_length' => 12000,
+				'has_more' => false, 'next_offset' => null, 'content' => str_repeat('"', 12000),
 			];
 			$toolProvider->expects($this->once())->method('executeTool')->willReturn([
 				'content' => [['type' => 'text', 'text' => json_encode($page, JSON_THROW_ON_ERROR)]],
@@ -1750,12 +1827,12 @@ class AgentExecutorTest extends TestCase {
 			$this->expectSyncTurns($llmClient, [
 				$this->turn('', [$this->toolCall('read-page', $name, '{}')], 'tool_calls'),
 				$this->turn('Done', [], 'stop'),
-			], function (int $index, array $messages) use ($oversizedMetadata): void {
+			], function (int $index, array $messages) use ($oversizedMetadata, $limit): void {
 				if ($index !== 1) {
 					return;
 				}
 				$output = $messages[2]['content'];
-				$this->assertLessThanOrEqual(4000, mb_strlen($output, 'UTF-8'));
+				$this->assertLessThanOrEqual($limit, mb_strlen($output, 'UTF-8'));
 				$delivered = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
 				if ($oversizedMetadata) {
 					$this->assertSame('tool_execution_failed', $this->decodeToolError($output)['code']);
@@ -1973,6 +2050,529 @@ class AgentExecutorTest extends TestCase {
 		$this->assertSame(['call', 'execute', 'result'], $traceOrder);
 	}
 
+	public function testLastTurnAnswersWithoutToolsAndReportsTheStepLimit(): void {
+		foreach ([false, true] as $stream) {
+			[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+			$toolProvider->expects($this->exactly(2))->method('executeTool')->willReturn(['text' => 'result']);
+			$turns = [
+				$this->turn('', [$this->toolCall('one', 'search_test', '{"query":"a"}')], 'tool_calls'),
+				$this->turn('', [$this->toolCall('two', 'search_test', '{"query":"b"}')], 'tool_calls'),
+				$this->turn('Two searches done, the third topic is missing.', [], 'stop'),
+			];
+			$index = 0;
+			$streamed = [];
+			$llmClient->expects($this->exactly(3))
+				->method($stream ? 'streamAgentTurn' : 'sendAgentTurn')
+				->willReturnCallback(function (string $systemPrompt, array $messages, ...$rest) use (&$index, $turns, $stream): AgentTurn {
+					$options = $rest[count($rest) - 1];
+					$options['provider_attempt_budget']->consume();
+					$this->assertNotEmpty($options['tools'], 'The tool list stays, so earlier tool calls remain valid history');
+					$lastMessage = $messages[count($messages) - 1];
+					if ($index < 2) {
+						$this->assertNull($options['tool_choice']);
+						$this->assertStringNotContainsString('Last Step Of This Request', $systemPrompt);
+						$this->assertStringNotContainsString('Step limit reached', (string)$lastMessage['content']);
+					} else {
+						$this->assertSame('none', $options['tool_choice']);
+						$this->assertStringStartsWith('system', $systemPrompt);
+						$this->assertStringContainsString('Last Step Of This Request', $systemPrompt);
+						$this->assertStringContainsString('reply in plain text now', $systemPrompt);
+						$this->assertStringContainsString('next_offset', $systemPrompt);
+						$this->assertSame('tool', $lastMessage['role']);
+						$this->assertSame(
+							"result\n\n[Step limit reached. No further tool call is possible in this request: a tool call now would be "
+							. 'discarded and the user would get no answer. Reply to the user in plain text now.]',
+							$lastMessage['content'],
+							'The newest tool result tells the model that it has to answer'
+						);
+						$this->assertSame('result', $messages[count($messages) - 3]['content'], 'Only the last tool result carries the notice');
+						if ($stream) {
+							$rest[1](['content' => 'Two searches done, the third topic is missing.']);
+						}
+					}
+					return $turns[$index++];
+				});
+			$options = $this->builtInOptions(['search_test']) + ['max_turns' => 3];
+			if ($stream) {
+				$options['on_partial_result'] = static function (string $partial) use (&$streamed): void {
+					$streamed[] = $partial;
+				};
+				$options['on_tool_progress'] = static function (): void {};
+			}
+
+			$result = $executor->run('system', [['role' => 'user', 'content' => 'Research three topics']], [], $options);
+
+			$this->assertSame('incomplete', $result['status']);
+			$this->assertSame('max_turns', $result['terminalReason']);
+			$this->assertSame('Two searches done, the third topic is missing.', $result['content']);
+			$this->assertSame(3, $result['logicalTurns']);
+			$this->assertSame(3, $result['providerAttempts'], 'The answer is the last allowed turn, not an extra request');
+			$this->assertCount(2, $result['toolInvocations']);
+			$this->assertSame($stream ? ['Two searches done, the third topic is missing.'] : [], $streamed);
+			$this->assertStringNotContainsString(
+				'Step limit reached',
+				json_encode($result['messages'], JSON_THROW_ON_ERROR),
+				'The notice belongs to the request of the answer turn, not to the tool result'
+			);
+		}
+	}
+
+	#[DataProvider('lastTurnsWithoutAnAnswer')]
+	public function testLastTurnWithoutAnAnswerEndsAtTheStepLimitAndExecutesNothing(string $outcome, string $expectedStatus, string $expectedReason): void {
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+		$toolProvider->expects($this->once())->method('executeTool')->willReturn(['text' => 'result']);
+		$index = 0;
+		$llmClient->expects($this->exactly(2))
+			->method('sendAgentTurn')
+			->willReturnCallback(function (...$arguments) use (&$index, $outcome): AgentTurn {
+				$options = $arguments[count($arguments) - 1];
+				$options['provider_attempt_budget']->consume();
+				if ($index++ === 0) {
+					return $this->turn('', [$this->toolCall('one', 'search_test', '{"query":"a"}')], 'tool_calls');
+				}
+				$this->assertSame('none', $options['tool_choice']);
+				return match ($outcome) {
+					// A provider that ignores tool_choice, or a model that writes its tool call as text.
+					'tool call' => $this->turn('', [$this->toolCall('late', 'search_test', '{"query":"b"}')], 'tool_calls'),
+					'empty' => $this->turn('', [], 'stop'),
+					'provider outage' => throw new \Exception('LLM request failed', 0, new \Exception('LLM provider returned HTTP status 503', 503)),
+					'context overflow' => throw new ContextLengthExceededException(400),
+				};
+			});
+
+		$result = $executor->run(
+			'system',
+			[['role' => 'user', 'content' => 'Question']],
+			[],
+			$this->builtInOptions(['search_test']) + ['max_turns' => 2]
+		);
+
+		$this->assertSame($expectedStatus, $result['status']);
+		$this->assertSame($expectedReason, $result['terminalReason']);
+		$this->assertSame('', $result['content']);
+		$this->assertCount(1, $result['toolInvocations'], 'A tool call of the last turn is never executed');
+		$this->assertSame(2, $result['providerAttempts']);
+	}
+
+	/** @return array<string,array{string,string,string}> */
+	public static function lastTurnsWithoutAnAnswer(): array {
+		return [
+			'tool call' => ['tool call', 'budget_exhausted', 'max_turns'],
+			'empty' => ['empty', 'budget_exhausted', 'max_turns'],
+			'provider outage' => ['provider outage', 'error', 'provider_error'],
+			'context overflow' => ['context overflow', 'error', ContextLengthExceededException::REASON],
+		];
+	}
+
+	#[DataProvider('rejectedAnswerTurns')]
+	public function testAnswerTurnIsSentAgainWithoutToolChoiceWhenTheProviderRejectsIt(bool $rejectsAgain, string $expectedStatus, string $expectedReason): void {
+		foreach ([false, true] as $stream) {
+			[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+			$toolProvider->expects($this->once())->method('executeTool')->willReturn(['text' => 'result']);
+			$rejection = static fn (): \Exception => new \Exception(
+				'LLM request failed',
+				0,
+				new \Exception('LLM provider returned HTTP status 400: tool_choice "none" is not supported', 400)
+			);
+			$index = 0;
+			$toolChoices = [];
+			$llmClient->expects($this->exactly(3))
+				->method($stream ? 'streamAgentTurn' : 'sendAgentTurn')
+				->willReturnCallback(function (string $systemPrompt, array $messages, ...$rest) use (&$index, &$toolChoices, $rejection, $rejectsAgain): AgentTurn {
+					$options = $rest[count($rest) - 1];
+					$options['provider_attempt_budget']->consume();
+					$toolChoices[] = $options['tool_choice'];
+					if ($index++ === 0) {
+						return $this->turn('', [$this->toolCall('one', 'search_test', '{"query":"a"}')], 'tool_calls');
+					}
+					$this->assertStringContainsString('Last Step Of This Request', $systemPrompt);
+					$this->assertStringEndsWith('Reply to the user in plain text now.]', $messages[count($messages) - 1]['content']);
+					if ($index === 2 || $rejectsAgain) {
+						throw $rejection();
+					}
+					return $this->turn('One search done.', [], 'stop');
+				});
+			$options = $this->builtInOptions(['search_test']) + ['max_turns' => 2];
+			if ($stream) {
+				$options['on_partial_result'] = static function (): void {};
+				$options['on_tool_progress'] = static function (): void {};
+			}
+
+			$result = $executor->run('system', [['role' => 'user', 'content' => 'Question']], [], $options);
+
+			$this->assertSame([null, 'none', null], $toolChoices, 'tool_choice none only backs up the instructions');
+			$this->assertSame($expectedStatus, $result['status']);
+			$this->assertSame($expectedReason, $result['terminalReason']);
+			$this->assertSame($rejectsAgain ? '' : 'One search done.', $result['content']);
+			$this->assertSame($rejectsAgain ? 1 : 2, $result['logicalTurns'], 'The second attempt belongs to the same turn');
+			$this->assertSame(3, $result['providerAttempts']);
+		}
+	}
+
+	/** @return array<string,array{bool,string,string}> */
+	public static function rejectedAnswerTurns(): array {
+		return [
+			'accepted without tool_choice' => [false, 'incomplete', 'max_turns'],
+			'rejected for another reason' => [true, 'error', 'provider_error'],
+		];
+	}
+
+	public function testAnswerTurnIsNotSentAgainAfterTextWasStreamed(): void {
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+		$toolProvider->expects($this->once())->method('executeTool')->willReturn(['text' => 'result']);
+		$index = 0;
+		$llmClient->expects($this->exactly(2))
+			->method('streamAgentTurn')
+			->willReturnCallback(function (string $systemPrompt, array $messages, array $knownToolNames, callable $onDelta, ...$rest) use (&$index): AgentTurn {
+				$rest[count($rest) - 1]['provider_attempt_budget']->consume();
+				if ($index++ === 0) {
+					return $this->turn('', [$this->toolCall('one', 'search_test', '{"query":"a"}')], 'tool_calls');
+				}
+				$onDelta(['content' => 'One search']);
+				throw new \Exception('LLM stream failed', 0, new \Exception('LLM provider returned HTTP status 400', 400));
+			});
+
+		$result = $executor->run(
+			'system',
+			[['role' => 'user', 'content' => 'Question']],
+			[],
+			$this->builtInOptions(['search_test']) + [
+				'max_turns' => 2,
+				'on_partial_result' => static function (): void {},
+				'on_tool_progress' => static function (): void {},
+			]
+		);
+
+		$this->assertSame('error', $result['status'], 'A second attempt would repeat text the user has already seen');
+		$this->assertSame('provider_error', $result['terminalReason']);
+	}
+
+	public function testOnlyTurnOfARunKeepsItsTools(): void {
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->searchToolDefinition()]);
+		$toolProvider->expects($this->never())->method('executeTool');
+		$this->expectSyncTurns(
+			$llmClient,
+			[$this->turn('Answer', [], 'stop')],
+			function (int $index, array $messages, array $knownToolNames, array $options, string $systemPrompt): void {
+				$this->assertNull($options['tool_choice']);
+				$this->assertStringNotContainsString('Last Step Of This Request', $systemPrompt);
+			}
+		);
+
+		$result = $executor->run(
+			'system',
+			[['role' => 'user', 'content' => 'Question']],
+			[],
+			$this->builtInOptions(['search_test']) + ['max_turns' => 1]
+		);
+
+		$this->assertSame('completed', $result['status']);
+	}
+
+	public function testPagedReadsUseALargerLimitWithinTheReadBudgetOfTheRequest(): void {
+		$name = BuiltInToolProvider::TOOL_WIKI_READ_PAGE;
+		$content = str_repeat("Zeile mit \"Anführung\" und ü.\n", 2400);
+		$total = mb_strlen($content, 'UTF-8');
+		$this->assertGreaterThan(AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET, $total);
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->toolDefinition($name, [
+			'type' => 'object',
+			'properties' => ['path' => ['type' => 'string'], 'offset' => ['type' => 'integer'], 'limit' => ['type' => 'integer']],
+			'required' => ['path'],
+		])]);
+		$requestedLimits = [];
+		$toolProvider->expects($this->exactly(3))->method('executeTool')
+			->willReturnCallback(function (string $tool, array $arguments) use ($content, $total, &$requestedLimits): array {
+				$requestedLimits[] = $arguments['limit'];
+				$slice = mb_substr($content, $arguments['offset'], $arguments['limit'], 'UTF-8');
+				$next = $arguments['offset'] + mb_strlen($slice, 'UTF-8');
+				return ['content' => [['type' => 'text', 'text' => json_encode([
+					'success' => true, 'action' => 'read', 'path' => 'long.md', 'offset' => $arguments['offset'],
+					'limit' => $arguments['limit'], 'returned_length' => mb_strlen($slice, 'UTF-8'), 'total_length' => $total,
+					'has_more' => $next < $total, 'next_offset' => $next < $total ? $next : null, 'content' => $slice,
+				], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)]]];
+			});
+		$offset = 0;
+		$read = '';
+		$delivered = 0;
+		$refusal = null;
+		$index = 0;
+		$llmClient->expects($this->exactly(5))->method('sendAgentTurn')
+			->willReturnCallback(function (string $systemPrompt, array $messages, array $knownToolNames, ?string $model, array $options) use (&$index, &$offset, &$read, &$delivered, &$refusal, $name, $content): AgentTurn {
+				$options['provider_attempt_budget']->consume();
+				if ($index > 0) {
+					$output = $messages[count($messages) - 1]['content'];
+					$page = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
+					if (($page['ok'] ?? null) === false) {
+						$refusal = $page['error'];
+					} else {
+						$this->assertLessThanOrEqual(AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT, mb_strlen($output, 'UTF-8'));
+						$this->assertGreaterThan(AgentExecutor::TOOL_OUTPUT_LIMIT, mb_strlen($output, 'UTF-8'));
+						$this->assertSame($offset, $page['offset']);
+						$this->assertSame(mb_strlen($page['content'], 'UTF-8'), $page['returned_length']);
+						$this->assertTrue($page['has_more']);
+						$delivered += mb_strlen($output, 'UTF-8');
+						$read .= $page['content'];
+						$offset = $page['next_offset'];
+					}
+				}
+				if ($index++ < 4) {
+					// A model that just follows next_offset, without a limit of its own.
+					return $this->turn('', [$this->toolCall('read-' . $index, $name, json_encode(['path' => 'long.md', 'offset' => $offset]))], 'tool_calls');
+				}
+				return $this->turn('Read ' . mb_strlen($read, 'UTF-8') . ' characters.', [], 'stop');
+			});
+
+		$result = $executor->run('system', [['role' => 'user', 'content' => 'Read long.md']], [], $this->builtInOptions([$name]));
+
+		$this->assertSame('completed', $result['status']);
+		$this->assertSame([16000, 16000, 16000], $requestedLimits, 'A read may use a third of the budget of the request');
+		$this->assertSame(mb_substr($content, 0, mb_strlen($read, 'UTF-8'), 'UTF-8'), $read, 'The pages follow each other without a gap');
+		$this->assertLessThanOrEqual(AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET, $delivered);
+		$this->assertGreaterThan(40000, mb_strlen($read, 'UTF-8'));
+		$this->assertSame('read_budget_exhausted', $refusal['code'] ?? null, 'The fourth read is refused instead of growing the request');
+		$this->assertSame($offset, $refusal['details']['offset'] ?? null, 'The model can tell the user where to continue');
+		$this->assertStringContainsString('Answer the user now', $refusal['message']);
+		$this->assertSame(['ok', 'ok', 'ok', 'error'], array_column($result['toolInvocations'], 'status'));
+	}
+
+	public function testPassageThatWasAlreadyReadInThisRequestIsNotSentAgain(): void {
+		$name = BuiltInToolProvider::TOOL_ROOM_READ;
+		$content = str_repeat('Satz mit ü und "Anführung". ', 1200);
+		$total = mb_strlen($content, 'UTF-8');
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->toolDefinition($name, [
+			'type' => 'object',
+			'properties' => ['document' => ['type' => 'string'], 'offset' => ['type' => 'integer'], 'limit' => ['type' => 'integer']],
+		])]);
+		$requestedLimits = [];
+		$toolProvider->expects($this->exactly(6))->method('executeTool')
+			->willReturnCallback(function (string $tool, array $arguments) use ($content, $total, &$requestedLimits): array {
+				$requestedLimits[] = $arguments['limit'];
+				$offset = $arguments['offset'] ?? 0;
+				$slice = mb_substr($content, $offset, $arguments['limit'], 'UTF-8');
+				$next = $offset + mb_strlen($slice, 'UTF-8');
+				return ['content' => [['type' => 'text', 'text' => json_encode([
+					'success' => true, 'action' => 'read', 'document' => 'notes.md', 'document_id' => 4, 'offset' => $offset,
+					'limit' => $arguments['limit'], 'returned_length' => mb_strlen($slice, 'UTF-8'), 'total_length' => $total,
+					'has_more' => $next < $total, 'next_offset' => $next < $total ? $next : null, 'content' => $slice,
+				], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]]];
+			});
+		$pages = [];
+		$index = 0;
+		$llmClient->expects($this->exactly(4))->method('sendAgentTurn')
+			->willReturnCallback(function (string $systemPrompt, array $messages, array $knownToolNames, ?string $model, array $options) use (&$index, &$pages, $name): AgentTurn {
+				$options['provider_attempt_budget']->consume();
+				foreach ($messages as $message) {
+					if (($message['role'] ?? '') === 'tool') {
+						$pages[$message['tool_call_id']] = json_decode($message['content'], true, 512, JSON_THROW_ON_ERROR);
+					}
+				}
+				return match ($index++) {
+					// A model that asks for the start of the same document three times in one turn, each time in other words.
+					0 => $this->turn('', [
+						$this->toolCall('first', $name, '{"document":"notes.md","offset":0}'),
+						$this->toolCall('second', $name, '{}'),
+						$this->toolCall('third', $name, '{"document":"4","limit":5000}'),
+					], 'tool_calls'),
+					1 => $this->turn('', [$this->toolCall('fourth', $name, json_encode(['offset' => $pages['second']['next_offset']]))], 'tool_calls'),
+					2 => $this->turn('', [
+						$this->toolCall('fifth', $name, json_encode(['offset' => $pages['fourth']['next_offset']])),
+						$this->toolCall('sixth', $name, '{"offset":100}'),
+					], 'tool_calls'),
+					default => $this->turn('Done.', [], 'stop'),
+				};
+			});
+
+		$result = $executor->run('system', [['role' => 'user', 'content' => 'Read notes.md']], [], $this->builtInOptions([$name]));
+
+		$this->assertSame('completed', $result['status']);
+		$firstEnd = $pages['first']['next_offset'];
+		$this->assertSame($firstEnd, mb_strlen($pages['first']['content'], 'UTF-8'));
+		foreach (['second', 'third'] as $repeated) {
+			$this->assertSame('', $pages[$repeated]['content'], 'The same passage is not sent a second time');
+			$this->assertSame(0, $pages[$repeated]['returned_length']);
+			$this->assertTrue($pages[$repeated]['has_more']);
+			$this->assertSame($firstEnd, $pages[$repeated]['next_offset'], 'The model learns where the text goes on');
+			$this->assertSame(
+				'Characters 0 to ' . $firstEnd . ' of this text were returned earlier in this request and are not repeated. Continue with offset=' . $firstEnd . '.',
+				$pages[$repeated]['already_returned']
+			);
+		}
+		$this->assertSame([16000, 16000, 5000, 16000], array_slice($requestedLimits, 0, 4), 'The repeated reads did not use up the read budget');
+		$this->assertSame($firstEnd, $pages['fourth']['offset']);
+		$this->assertSame(
+			$content,
+			$pages['first']['content'] . $pages['fourth']['content'] . $pages['fifth']['content'],
+			'The whole document arrives once'
+		);
+		$this->assertNull($pages['fifth']['next_offset']);
+		$this->assertFalse($pages['sixth']['has_more'], 'Everything from there on was read: the ranges of the pages are joined');
+		$this->assertNull($pages['sixth']['next_offset']);
+		$this->assertSame(
+			'Characters 0 to ' . $total . ' of this text were returned earlier in this request and are not repeated. There is no more text after them.',
+			$pages['sixth']['already_returned']
+		);
+	}
+
+	#[DataProvider('changesBetweenTwoReads')]
+	public function testPassageIsReadAgainAfterItMayHaveChanged(string $between, bool $expectRepeated): void {
+		$read = BuiltInToolProvider::TOOL_WIKI_READ_PAGE;
+		$write = BuiltInToolProvider::TOOL_WIKI_WRITE_PAGE;
+		$search = BuiltInToolProvider::TOOL_WIKI_SEARCH;
+		$schema = ['type' => 'object', 'properties' => ['path' => ['type' => 'string'], 'query' => ['type' => 'string']]];
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([
+			$this->toolDefinition($read, $schema),
+			$this->toolDefinition($write, $schema),
+			$this->toolDefinition($search, $schema),
+		]);
+		$reads = 0;
+		$toolProvider->method('executeTool')
+			->willReturnCallback(static function (string $tool) use ($read, $between, &$reads): array {
+				if ($tool !== $read) {
+					return ['text' => 'done'];
+				}
+				$content = ++$reads === 2 && $between === 'edit by somebody else' ? 'First line. A second line.' : 'First line.';
+				return ['content' => [['type' => 'text', 'text' => json_encode([
+					'success' => true, 'action' => 'read', 'path' => 'page.md', 'offset' => 0, 'limit' => 16000,
+					'returned_length' => strlen($content), 'total_length' => strlen($content), 'has_more' => false, 'next_offset' => null,
+					'content' => $content,
+				], JSON_THROW_ON_ERROR)]]];
+			});
+		$second = null;
+		$turns = [$this->turn('', [$this->toolCall('first', $read, '{"path":"page.md"}')], 'tool_calls')];
+		if ($between === 'own write') {
+			$turns[] = $this->turn('', [$this->toolCall('write', $write, '{"path":"page.md"}')], 'tool_calls');
+		} elseif ($between === 'search') {
+			$turns[] = $this->turn('', [$this->toolCall('search', $search, '{"query":"line"}')], 'tool_calls');
+		}
+		$turns[] = $this->turn('', [$this->toolCall('second', $read, '{"path":"page.md"}')], 'tool_calls');
+		$turns[] = $this->turn('Done.', [], 'stop');
+		$this->expectSyncTurns($llmClient, $turns, function (int $index, array $messages) use (&$second, $turns): void {
+			if ($index === count($turns) - 1) {
+				$second = json_decode($messages[count($messages) - 1]['content'], true, 512, JSON_THROW_ON_ERROR);
+			}
+		});
+
+		$result = $executor->run('system', [['role' => 'user', 'content' => 'Update page.md']], [], $this->builtInOptions([$read, $write, $search]));
+
+		$this->assertSame('completed', $result['status']);
+		$this->assertSame($expectRepeated, array_key_exists('already_returned', $second));
+		$this->assertSame($expectRepeated ? '' : ($between === 'edit by somebody else' ? 'First line. A second line.' : 'First line.'), $second['content']);
+	}
+
+	/** @return array<string,array{string,bool}> */
+	public static function changesBetweenTwoReads(): array {
+		return [
+			'nothing in between' => ['nothing', true],
+			'a search in between' => ['search', true],
+			'a write of the bot in between' => ['own write', false],
+			'another length: somebody else changed the page' => ['edit by somebody else', false],
+		];
+	}
+
+	public function testReadBudgetOfTheRequestIsConfigurableWithinBounds(): void {
+		$name = BuiltInToolProvider::TOOL_WIKI_READ_PAGE;
+		foreach ([[96000, 32000], [1, 4000], [10_000_000, 160000], ['many', 16000]] as [$budget, $expectedLimit]) {
+			[$executor, $llmClient, , $toolProvider] = $this->createHarness([$this->toolDefinition($name, [
+				'type' => 'object',
+				'properties' => ['path' => ['type' => 'string'], 'offset' => ['type' => 'integer'], 'limit' => ['type' => 'integer']],
+			])]);
+			$toolProvider->expects($this->once())->method('executeTool')
+				->willReturnCallback(function (string $tool, array $arguments) use ($expectedLimit): array {
+					$this->assertSame($expectedLimit, $arguments['limit']);
+					return ['content' => [['type' => 'text', 'text' => '{"success":true,"action":"read","offset":0,"total_length":2,"returned_length":2,"has_more":false,"next_offset":null,"content":"ok"}']]];
+				});
+			$this->expectSyncTurns($llmClient, [
+				$this->turn('', [$this->toolCall('read', $name, '{"path":"a.md","limit":900000}')], 'tool_calls'),
+				$this->turn('Done', [], 'stop'),
+			]);
+
+			$result = $executor->run('system', [['role' => 'user', 'content' => 'Read']], [], $this->builtInOptions([$name]) + ['read_output_budget' => $budget]);
+
+			$this->assertSame('completed', $result['status']);
+		}
+		$this->assertSame(AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT * 3, AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET);
+		$this->assertSame(AgentExecutor::MAX_READ_OUTPUT_LIMIT * 3, AgentExecutor::MAX_READ_OUTPUT_BUDGET);
+		$this->assertSame(AgentExecutor::TOOL_OUTPUT_LIMIT * 3, AgentExecutor::MIN_READ_OUTPUT_BUDGET);
+	}
+
+	public function testSmallerReadLimitOfTheModelIsKeptAndOtherToolsDoNotUseTheReadBudget(): void {
+		$name = BuiltInToolProvider::TOOL_ROOM_READ;
+		[$executor, $llmClient, , $toolProvider] = $this->createHarness([
+			$this->searchToolDefinition(),
+			$this->toolDefinition($name, [
+				'type' => 'object',
+				'properties' => ['document' => ['type' => 'string'], 'offset' => ['type' => 'integer'], 'limit' => ['type' => 'integer']],
+			]),
+		]);
+		$limits = [];
+		$toolProvider->expects($this->exactly(4))->method('executeTool')
+			->willReturnCallback(function (string $tool, array $arguments) use ($name, &$limits): array {
+				if ($tool !== $name) {
+					return ['text' => str_repeat('s', 30000)];
+				}
+				$limits[] = $arguments['limit'];
+				if (($arguments['document'] ?? '') === '') {
+					return ['content' => [['type' => 'text', 'text' => json_encode(['success' => true, 'action' => 'list', 'documents' => [['id' => 3, 'name' => 'a.md']]], JSON_THROW_ON_ERROR)]]];
+				}
+				return ['content' => [['type' => 'text', 'text' => json_encode([
+					'success' => true, 'action' => 'read', 'document' => 'a.md', 'offset' => 0, 'limit' => $arguments['limit'],
+					'returned_length' => $arguments['limit'], 'total_length' => 90000, 'has_more' => true,
+					'next_offset' => $arguments['limit'], 'content' => str_repeat('d', $arguments['limit']),
+				], JSON_THROW_ON_ERROR)]]];
+			});
+		$this->expectSyncTurns($llmClient, [
+			$this->turn('', [
+				$this->toolCall('search', 'search_test', '{"query":"x"}'),
+				$this->toolCall('list', $name, '{}'),
+				$this->toolCall('peek', $name, '{"document":"a.md","limit":500}'),
+				$this->toolCall('page', $name, '{"document":"a.md","limit":"16000"}'),
+			], 'tool_calls'),
+			$this->turn('Done', [], 'stop'),
+		], function (int $index, array $messages): void {
+			if ($index !== 1) {
+				return;
+			}
+			$this->assertSame(AgentExecutor::TOOL_OUTPUT_LIMIT + 3, mb_strlen($messages[2]['content'], 'UTF-8'), 'A search result keeps the general limit');
+			$this->assertSame('list', json_decode($messages[3]['content'], true, 512, JSON_THROW_ON_ERROR)['action']);
+			$this->assertSame(500, json_decode($messages[4]['content'], true, 512, JSON_THROW_ON_ERROR)['returned_length']);
+			$page = json_decode($messages[5]['content'], true, 512, JSON_THROW_ON_ERROR);
+			$this->assertLessThanOrEqual(AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT, mb_strlen($messages[5]['content'], 'UTF-8'));
+			$this->assertGreaterThan(15000, $page['returned_length']);
+			$this->assertSame($page['returned_length'], $page['next_offset']);
+		});
+
+		$result = $executor->run('system', [['role' => 'user', 'content' => 'Read']], [], $this->builtInOptions(['search_test', $name]));
+
+		$this->assertSame('completed', $result['status']);
+		$this->assertSame([16000, 500, 16000], $limits);
+	}
+
+	public function testToolThatComesWithAnAssignedToolIsOfferedWithoutItsOwnAssignment(): void {
+		$read = $this->toolDefinition(BuiltInToolProvider::TOOL_ROOM_READ) + ['implied_by' => BuiltInToolProvider::TOOL_ROOM_SEARCH];
+		foreach ([[BuiltInToolProvider::TOOL_ROOM_SEARCH], ['search_test']] as $assigned) {
+			[$executor, $llmClient] = $this->createHarness([
+				$this->searchToolDefinition(BuiltInToolProvider::TOOL_ROOM_SEARCH),
+				$this->searchToolDefinition(),
+				$read,
+			]);
+			$this->expectSyncTurns(
+				$llmClient,
+				[$this->turn('Answer', [], 'stop')],
+				function (int $index, array $messages, array $knownToolNames) use ($assigned): void {
+					$this->assertSame(
+						$assigned === ['search_test'] ? ['search_test'] : [BuiltInToolProvider::TOOL_ROOM_SEARCH, BuiltInToolProvider::TOOL_ROOM_READ],
+						$knownToolNames
+					);
+				}
+			);
+
+			$result = $executor->run('system', [['role' => 'user', 'content' => 'Question']], [], $this->builtInOptions($assigned));
+
+			$this->assertSame('completed', $result['status']);
+		}
+	}
+
+
 	/**
 	 * @param array<int,array<string,mixed>> $availableTools
 	 * @return array{AgentExecutor,LLMClient,ToolRegistry,ToolProviderRegistry,McpClient}
@@ -2022,7 +2622,7 @@ class AgentExecutorTest extends TestCase {
 				$this->assertInstanceOf(ProviderAttemptBudget::class, $options['provider_attempt_budget'] ?? null);
 				$options['provider_attempt_budget']->consume();
 				if ($inspect !== null) {
-					$inspect($index, $messages, $knownToolNames, $options);
+					$inspect($index, $messages, $knownToolNames, $options, $systemPrompt);
 				}
 				return $turns[$index++];
 			});

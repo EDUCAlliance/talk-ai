@@ -37,6 +37,16 @@ The course catalogue section configures which web address bots use for a course:
 
 Enter the server address and, if the server requires it, a key. **Detect and test** looks for the Docling Serve or the AcademicCloud/EDUC-compatible API, chooses the authentication and proves the result with one small PDF conversion. Docling Serve wins if a server offers both. A successful detection fills in profile and authentication as unsaved changes; a failed one leaves the form unchanged. Both can still be set manually. See [Docling setup](DOCLING.md) for the detection steps.
 
+## Reading budget of a request
+
+A bot reads wiki pages and uploaded documents in pages of up to 16,000 characters, and up to 48,000 characters in one request. The default fits models with a context window of about 32,000 tokens. There is no field for it in the settings; administrators of models with a larger context window raise it on the command line:
+
+```bash
+sudo -u www-data php occ config:app:set educai agent_read_budget_chars --value=120000
+```
+
+Values from 12,000 to 480,000 are used, and one read may use a third of the budget. `occ config:app:delete educai agent_read_budget_chars` returns to the default. See [reading wiki pages and uploaded documents](webhook-limits.md#reading-wiki-pages-and-uploaded-documents) for how the budget relates to the context window.
+
 ## Released models
 
 With **Bots may choose a released model themselves** switched on, models are released per provider in a checklist with a filter. Released models are listed first. The list marks the default and fallback model, newly listed models (first listed within the last 14 days) and released models that the provider's current model list does not contain (**Not listed**). Newly listed models are never released automatically. Models the provider does not list can be added with their provider and model ID.

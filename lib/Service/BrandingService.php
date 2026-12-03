@@ -14,6 +14,8 @@ class BrandingService {
 	public const LEGACY_EDUC_NAME = 'EDUC AI';
 	public const DISPLAY_NAME_KEY = 'display_name';
 	public const WIKI_ROOT_KEY = 'wiki_root_folder';
+	/** Read by the app Custom menu (side_menu) as the name of an app; it shows the package name otherwise. */
+	public const MENU_NAME_KEY = 'app.navigation.name';
 	private const APP_ID = 'educai';
 
 	public function __construct(private ?IConfig $config = null) {}
@@ -53,10 +55,29 @@ class BrandingService {
 		}
 		$this->initializeDefaults();
 		$this->config->setAppValue(self::APP_ID, self::DISPLAY_NAME_KEY, $name);
+		$this->config->setAppValue(self::APP_ID, self::MENU_NAME_KEY, $name);
 	}
 
 	public function resetDisplayName(): void {
 		$this->setDisplayName(self::DEFAULT_DISPLAY_NAME);
+	}
+
+	/**
+	 * Gives Custom menu a display name that was set before the app wrote it there. A name Custom menu
+	 * already has is kept, and an installation without branding gets no entry.
+	 *
+	 * @return bool whether the name was written
+	 */
+	public function adoptDisplayNameForCustomMenu(): bool {
+		if ($this->config === null) {
+			return false;
+		}
+		$name = $this->getDisplayName();
+		if ($name === self::DEFAULT_DISPLAY_NAME || $this->config->getAppValue(self::APP_ID, self::MENU_NAME_KEY, '') !== '') {
+			return false;
+		}
+		$this->config->setAppValue(self::APP_ID, self::MENU_NAME_KEY, $name);
+		return true;
 	}
 
 	/** @return array{displayName:string,wikiRootFolder:string} */

@@ -2729,8 +2729,9 @@ class BotServiceTest extends TestCase {
 	public function testProcessMessageMapsNonCompletedAgentResultToSafeResponse(
 		string $status,
 		string $terminalReason,
-		bool $contextOverflow = false,
+		string $expectedResponse,
 	): void {
+		$contextOverflow = $terminalReason === ContextLengthExceededException::REASON;
 		$bot = $this->createPersonalBot();
 		$conversationMapper = $this->createMock(ConversationMapper::class);
 		$toolRegistry = $this->createMock(ToolRegistry::class);
@@ -2792,9 +2793,7 @@ class BotServiceTest extends TestCase {
 		);
 
 		$this->assertSame(
-			$contextOverflow
-				? "This request is too large for the model's context window. Please shorten your message, reduce the conversation context, or choose a model with a larger context window."
-				: "Sorry, I'm having trouble connecting to the AI service right now. Please try again later.",
+			$expectedResponse,
 			$service->processMessage(
 				bot: $bot,
 				message: 'Hello',
@@ -2819,14 +2818,240 @@ class BotServiceTest extends TestCase {
 		$this->assertSame(['🔧 _Using tool: search_test..._'], $visibleToolProgress);
 	}
 
-	/** @return array<string,array{string,string,2?:bool}> */
+	/**
+	 * Only trouble with the provider is reported as an unavailable service. A run that stopped at one of its
+	 * own limits says so.
+	 *
+	 * @return array<string,array{string,string,string}>
+	 */
 	public static function nonCompletedAgentResults(): array {
+		$unavailable = "Sorry, I'm having trouble connecting to the AI service right now. Please try again later.";
+		$steps = 'I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages.';
+		$time = 'I could not finish this request: it took longer than one request may run. Please ask for a smaller part, or try again.';
 		return [
-			'content filter' => ['error', 'content_filter'],
-			'turn budget' => ['budget_exhausted', 'max_turns'],
-			'context overflow' => ['error', ContextLengthExceededException::REASON, true],
-			'incomplete with unrelated reason' => ['incomplete', 'provider_error'],
+			'content filter' => ['error', 'content_filter', $unavailable],
+			'provider error' => ['error', 'provider_error', $unavailable],
+			'turn budget' => ['budget_exhausted', 'max_turns', $steps],
+			'tool call budget' => ['budget_exhausted', 'max_tool_calls', $steps],
+			'repeated tool calls' => ['budget_exhausted', 'repetition_limit', $steps],
+			'time budget' => ['budget_exhausted', 'wall_clock', $time],
+			'provider attempts' => ['budget_exhausted', 'provider_attempts', $unavailable],
+			'context overflow' => [
+				'error',
+				ContextLengthExceededException::REASON,
+				"This request is too large for the model's context window. Please shorten your message, reduce the conversation context, or choose a model with a larger context window.",
+			],
+			'incomplete with unrelated reason' => ['incomplete', 'provider_error', $unavailable],
 		];
+	}
+
+	#[DataProvider('stepLimitedAgentOutputs')]
+	public function testProcessMessageDeliversTheAnswerOfTheLastTurnWithAStepLimitNotice(
+		bool $stream,
+		string $terminalContent,
+		?string $visibleContent,
+		bool $localized = false,
+		string $terminalReason = 'max_turns',
+	): void {
+		$bot = $this->createPersonalBot();
+		$conversationMapper = $this->createMock(ConversationMapper::class);
+		$toolRegistry = $this->createMock(ToolRegistry::class);
+		$agentExecutor = $this->createMock(AgentExecutor::class);
+		$toolProviderRegistry = $this->createToolProviderRegistryMock();
+		$rateLimitService = $this->createMock(RateLimitService::class);
+		$settingsService = $this->createMock(SettingsService::class);
+		$traceService = $this->createMock(TraceService::class);
+		$inserted = [];
+		$events = [];
+		$visiblePartials = [];
+		$incompleteReasons = [];
+		$executionErrors = [];
+		$userManager = $this->createUserManagerMock();
+		$l10nFactory = null;
+		$notice = 'Response possibly incomplete: step limit for one request reached. Ask me to continue if something is missing.';
+		$noAnswer = 'I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages.';
+		if ($localized) {
+			$user = $this->createUserMock();
+			$userManager->expects($this->once())->method('get')->with('owner')->willReturn($user);
+			$factoryBuilder = $this->getMockBuilder(IFactory::class);
+			$missingMethods = array_values(array_filter(
+				['getUserLanguage', 'get'],
+				static fn (string $method): bool => !method_exists(IFactory::class, $method),
+			));
+			if ($missingMethods !== []) {
+				$factoryBuilder->addMethods($missingMethods);
+			}
+			$l10nFactory = $factoryBuilder->getMock();
+			$l10nFactory->expects($this->once())->method('getUserLanguage')->with($user)->willReturn('de');
+			$l10nBuilder = $this->getMockBuilder(IL10N::class);
+			if (!method_exists(IL10N::class, 't')) {
+				$l10nBuilder->addMethods(['t']);
+			}
+			$l10n = $l10nBuilder->getMock();
+			$l10nFactory->expects($this->once())->method('get')->with('educai', 'de')->willReturn($l10n);
+			$l10n->expects($this->once())->method('t')->with($visibleContent === null ? $noAnswer : $notice)
+				->willReturn($visibleContent === null ? 'Nicht abgeschlossen: Schrittlimit.' : 'Antwort möglicherweise unvollständig: Schrittlimit erreicht.');
+			$notice = 'Antwort möglicherweise unvollständig: Schrittlimit erreicht.';
+			$noAnswer = 'Nicht abgeschlossen: Schrittlimit.';
+		}
+		$expected = $visibleContent === null ? $noAnswer : $visibleContent . "\n\n_" . $notice . '_';
+
+		$rateLimitService->method('isEnabled')->willReturn(false);
+		$settingsService->method('getSettings')->willReturn(new Settings());
+		$settingsService->method('getDefaultTemperature')->willReturn(0.2);
+		$conversationMapper->expects($this->exactly($visibleContent === null ? 1 : 2))
+			->method('insert')
+			->willReturnCallback(static function (Conversation $conversation) use (&$inserted): Conversation {
+				$inserted[] = $conversation;
+				return $conversation;
+			});
+		$conversationMapper->expects($this->once())
+			->method('findByBotRoomAndThread')
+			->willReturn([$this->createConversation('user', 'Review the whole page.')]);
+		$toolRegistry->method('getToolsForBot')->willReturn([]);
+		$toolRegistry->method('getBuiltInToolsForBot')->willReturn([]);
+		$agentExecutor->expects($this->once())
+			->method('run')
+			->willReturnCallback(function (string $systemPrompt, array $messages, array $loadout, array $options) use ($stream, $terminalContent, $terminalReason): array {
+				if ($stream) {
+					$emit = $options['on_partial_result'] ?? null;
+					$this->assertIsCallable($emit);
+					$emit("Discarded pre-tool paragraph.\n\n");
+					$options['on_tool_progress']('🔧 _Using tool: wiki_read_page..._');
+					$emit($terminalContent);
+				}
+
+				return [
+					'status' => 'incomplete',
+					'terminalReason' => $terminalReason,
+					'finishReason' => 'stop',
+					'content' => $terminalContent,
+					'messages' => [],
+					'toolInvocations' => [['toolCallId' => 'read-1', 'tool' => BuiltInToolProvider::TOOL_WIKI_READ_PAGE, 'status' => 'ok']],
+					'rateLimitHeaders' => [],
+				];
+			});
+		$traceService->method('recordEvent')
+			->willReturnCallback(static function (?int $runId, string $eventType, array $event = []) use (&$events): void {
+				$events[] = ['run_id' => $runId, 'event_type' => $eventType, 'event' => $event];
+			});
+		$service = $this->createBotService(
+			botMapper: $this->createMock(BotMapper::class),
+			permissionService: $this->createMock(PermissionService::class),
+			userManager: $userManager,
+			toolRegistry: $toolRegistry,
+			conversationMapper: $conversationMapper,
+			agentExecutor: $agentExecutor,
+			toolProviderRegistry: $toolProviderRegistry,
+			rateLimitService: $rateLimitService,
+			settingsService: $settingsService,
+			traceService: $traceService,
+			l10nFactory: $l10nFactory,
+		);
+
+		$response = $service->processMessage(
+			bot: $bot,
+			message: 'Review the whole page.',
+			roomToken: 'room-token',
+			userId: $localized ? 'users/owner' : 'owner',
+			onProgress: $stream ? static function (string $partial) use (&$visiblePartials): void {
+				$visiblePartials[] = $partial;
+			} : null,
+			traceRunId: 73,
+			onExecutionError: static function (?string $reason = null) use (&$executionErrors): void {
+				$executionErrors[] = $reason;
+			},
+			onToolProgress: static function (string $progress): void {
+			},
+			onIncomplete: static function (string $reason) use (&$incompleteReasons): void {
+				$incompleteReasons[] = $reason;
+			},
+		);
+
+		$this->assertSame($expected, $response);
+		$assistantResponses = array_values(array_filter(
+			$events,
+			static fn (array $event): bool => $event['event_type'] === 'assistant_response',
+		));
+		if ($visibleContent === null) {
+			// Nothing the user may read came back: this is the step limit without an answer.
+			$this->assertSame([], $visiblePartials);
+			$this->assertSame([], $incompleteReasons);
+			$this->assertSame(['Agent execution terminated: ' . $terminalReason], $executionErrors);
+			$this->assertSame([], $assistantResponses);
+			return;
+		}
+		$this->assertSame($stream ? [$expected] : [], $visiblePartials);
+		$this->assertSame([$terminalReason], $incompleteReasons);
+		$this->assertSame([], $executionErrors);
+		$this->assertSame('assistant', $inserted[1]->getRole());
+		$this->assertSame($response, $inserted[1]->getContent(), 'The next request continues from this answer');
+		$this->assertCount(1, $assistantResponses);
+		$this->assertSame('incomplete', $assistantResponses[0]['event']['status'] ?? null);
+		$this->assertSame($terminalReason, $assistantResponses[0]['event']['payload']['terminal_reason'] ?? null);
+		$this->assertSame($response, $assistantResponses[0]['event']['result']['content'] ?? null);
+		$this->assertStringNotContainsString('Discarded', json_encode([$response, $visiblePartials, $events], JSON_THROW_ON_ERROR));
+		$this->assertStringNotContainsString('private reasoning', json_encode([$response, $visiblePartials], JSON_THROW_ON_ERROR));
+	}
+
+	/** @return array<string,array{bool,string,?string,3?:bool,4?:string}> */
+	public static function stepLimitedAgentOutputs(): array {
+		$cases = [
+			'visible text' => ['Read up to offset 32000 of notes.md; the rest is missing.', 'Read up to offset 32000 of notes.md; the rest is missing.'],
+			'reasoning then text' => ["<think>private reasoning</think>\nPartial review.", 'Partial review.'],
+			'whitespace only' => [" \n\t", null],
+			'reasoning only' => ['<think>private reasoning only</think>', null],
+		];
+		$outputs = [];
+		foreach ([false, true] as $stream) {
+			foreach ($cases as $label => [$raw, $visible]) {
+				$outputs[($stream ? 'stream ' : 'sync ') . $label] = [$stream, $raw, $visible];
+			}
+		}
+		$outputs['localized stream visible text'] = [true, 'Teilweise geprüft.', 'Teilweise geprüft.', true];
+		$outputs['localized sync without answer'] = [false, '', null, true];
+		// A limit on tool calls ends with the same answer turn as the limit on turns.
+		$outputs['answer after the tool call limit'] = [true, 'Searched five topics.', 'Searched five topics.', false, 'max_tool_calls'];
+		$outputs['answer after a repeated tool call'] = [false, 'The search finds nothing.', 'The search finds nothing.', false, 'repetition_limit'];
+		$outputs['no answer after the tool call limit'] = [false, '', null, false, 'max_tool_calls'];
+		return $outputs;
+	}
+
+	public function testProcessMessagePassesTheReadBudgetOfTheSettingsToTheAgent(): void {
+		$conversationMapper = $this->createMock(ConversationMapper::class);
+		$toolRegistry = $this->createMock(ToolRegistry::class);
+		$agentExecutor = $this->createMock(AgentExecutor::class);
+		$rateLimitService = $this->createMock(RateLimitService::class);
+		$settingsService = $this->createMock(SettingsService::class);
+		$rateLimitService->method('isEnabled')->willReturn(false);
+		$settingsService->method('getSettings')->willReturn(new Settings());
+		$settingsService->method('getDefaultTemperature')->willReturn(0.2);
+		$settingsService->expects($this->once())->method('getAgentReadOutputBudget')->willReturn(96000);
+		$conversationMapper->method('insert')->willReturnArgument(0);
+		$conversationMapper->method('findByBotRoomAndThread')->willReturn([]);
+		$toolRegistry->method('getToolsForBot')->willReturn([]);
+		$toolRegistry->method('getBuiltInToolsForBot')->willReturn([]);
+		$agentExecutor->expects($this->once())
+			->method('run')
+			->willReturnCallback(function (string $systemPrompt, array $messages, array $loadout, array $options): array {
+				$this->assertSame(96000, $options['read_output_budget']);
+				return [
+					'status' => 'completed', 'terminalReason' => 'final_response', 'content' => 'Done.',
+					'messages' => [], 'toolInvocations' => [], 'rateLimitHeaders' => [],
+				];
+			});
+		$service = $this->createBotService(
+			botMapper: $this->createMock(BotMapper::class),
+			permissionService: $this->createMock(PermissionService::class),
+			toolRegistry: $toolRegistry,
+			conversationMapper: $conversationMapper,
+			agentExecutor: $agentExecutor,
+			toolProviderRegistry: $this->createToolProviderRegistryMock(),
+			rateLimitService: $rateLimitService,
+			settingsService: $settingsService,
+		);
+
+		$this->assertSame('Done.', $service->processMessage($this->createPersonalBot(), 'Hello', 'room-token', 'owner'));
 	}
 
 	public function testEnableTestingOverwritesPreviousReviewerSlot(): void {
@@ -3279,6 +3504,338 @@ class BotServiceTest extends TestCase {
 		$this->assertSame('approved', $approved->getApprovalStatus());
 		$this->assertTrue($approved->getAllowGuests());
 		$this->assertTrue($service->userCanAccessBot($approved, 'guests/3f2a9c'));
+	}
+
+	// ---- A bot for several teams or groups is approved part by part ----
+
+	public function testSubmittingForTwoTeamsCountsTheOwnTeamOfTheOwnerAsApproved(): void {
+		$bot = $this->createDraftTeamBot('dave', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$submitted = $service->submitForApproval(7, 'dave', 'Both teams asked for it.');
+
+		$this->assertSame('pending', $submitted->getApprovalStatus());
+		$this->assertSame(['team-1'], array_keys($submitted->getScopeApprovalsArray()));
+		$this->assertSame('dave', $submitted->getScopeApprovalsArray()['team-1']['by']);
+	}
+
+	public function testSubmittingWithoutOwnRightsStartsWithoutApprovals(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$this->assertSame([], $service->submitForApproval(7, 'alice')->getScopeApprovalsArray());
+	}
+
+	public function testAnOwnerWhoManagesEveryTeamStillApprovesTheSubmissionExplicitly(): void {
+		$bot = $this->createDraftTeamBot('dave', ['team-1']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$submitted = $service->submitForApproval(7, 'dave');
+
+		$this->assertSame('pending', $submitted->getApprovalStatus());
+		$this->assertSame([], $submitted->getScopeApprovalsArray());
+		$this->assertSame('approved', $service->approveBot(7, 'dave')->getApprovalStatus());
+	}
+
+	public function testTheBotGoesLiveWhenTheAdminOfTheLastTeamApproves(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+
+		$afterFirst = $service->approveBot(7, 'dave');
+		$this->assertSame('pending', $afterFirst->getApprovalStatus());
+		$this->assertNull($afterFirst->getApprovedAt());
+		$this->assertSame(['team-1'], array_keys($afterFirst->getScopeApprovalsArray()));
+		$firstTime = $afterFirst->getScopeApprovalsArray()['team-1']['at'];
+
+		// Approving the own part twice changes nothing
+		$again = $service->approveBot(7, 'dave');
+		$this->assertSame('pending', $again->getApprovalStatus());
+		$this->assertSame(['team-1' => ['by' => 'dave', 'at' => $firstTime]], $again->getScopeApprovalsArray());
+
+		$afterSecond = $service->approveBot(7, 'bob');
+		$this->assertSame('approved', $afterSecond->getApprovalStatus());
+		$this->assertSame('bob', $afterSecond->getApprovedBy());
+		$this->assertNotNull($afterSecond->getApprovedAt());
+		$this->assertNull($afterSecond->getScopeApprovals());
+	}
+
+	public function testANextcloudAdministratorApprovesForEveryTeamAtOnce(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+
+		$approved = $service->approveBot(7, 'admin');
+
+		$this->assertSame('approved', $approved->getApprovalStatus());
+		$this->assertSame('admin', $approved->getApprovedBy());
+		$this->assertNull($approved->getScopeApprovals());
+	}
+
+	public function testSomebodyWithoutATeamOfTheBotCannotApproveOrReject(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+
+		foreach (['approveBot', 'rejectBot'] as $action) {
+			try {
+				$service->$action(7, 'carol');
+				$this->fail($action . ' should be refused');
+			} catch (AuthorizationException) {
+				$this->assertSame('pending', $bot->getApprovalStatus());
+			}
+		}
+	}
+
+	public function testOneTeamAdminRejectsTheWholeSubmissionAndTheApprovalsAreForgotten(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+		$service->approveBot(7, 'dave');
+
+		$rejected = $service->rejectBot(7, 'bob', 'Not for our team.');
+
+		$this->assertSame('draft', $rejected->getApprovalStatus());
+		$this->assertSame('Not for our team.', $rejected->getRejectionReason());
+		$this->assertNull($rejected->getScopeApprovals());
+
+		// A new submission is reviewed again by both teams
+		$service->submitForApproval(7, 'alice');
+		$this->assertSame('pending', $service->approveBot(7, 'bob')->getApprovalStatus());
+	}
+
+	public function testEditingAWaitingBotAsksEveryTeamAgain(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+		$service->approveBot(7, 'dave');
+
+		$edited = $service->updateBot(id: 7, userId: 'alice', botName: 'Team bot', systemPrompt: 'A changed instruction.');
+
+		$this->assertSame('pending', $edited->getApprovalStatus());
+		$this->assertSame([], $edited->getScopeApprovalsArray());
+		$this->assertSame('pending', $service->approveBot(7, 'bob')->getApprovalStatus());
+		$this->assertSame('approved', $service->approveBot(7, 'dave')->getApprovalStatus());
+	}
+
+	public function testAddingATeamToAnApprovedBotNeedsOnlyTheNewTeamWhenTheOwnerManagesTheOld(): void {
+		$bot = $this->createDraftTeamBot('dave', ['team-1']);
+		$bot->setApprovalStatus('approved');
+		$bot->setApprovedBy('dave');
+		$bot->setApprovedAt(100);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$changed = $service->updateBot(
+			id: 7,
+			userId: 'dave',
+			botName: 'Team bot',
+			systemPrompt: 'An instruction.',
+			visibility: 'teams',
+			allowedTeams: ['team-1', 'team-2']
+		);
+
+		$this->assertSame('pending', $changed->getApprovalStatus());
+		$this->assertSame(json_encode(['team-1']), $changed->getAllowedTeams(), 'the approved version stays live');
+		$this->assertSame(['team-1'], array_keys($changed->getScopeApprovalsArray()));
+
+		$approved = $service->approveBot(7, 'bob');
+		$this->assertSame('approved', $approved->getApprovalStatus());
+		$this->assertSame(json_encode(['team-1', 'team-2']), $approved->getAllowedTeams());
+		$this->assertNull($approved->getScopeApprovals());
+	}
+
+	public function testAnApprovalForATeamThatLeftTheSubmissionDoesNotCount(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-2', 'team-3']);
+		$bot->setApprovalStatus('pending');
+		// Left over from an earlier submission for team-1 and team-2
+		$bot->setScopeApprovalsArray(['team-1' => ['by' => 'dave', 'at' => 5]]);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$afterBob = $service->approveBot(7, 'bob');
+
+		$this->assertSame('pending', $afterBob->getApprovalStatus());
+		$this->assertSame(['team-2'], array_keys($afterBob->getScopeApprovalsArray()));
+	}
+
+	public function testGroupsAreApprovedPartByPartAsWell(): void {
+		$bot = $this->createApprovedBot();
+		$bot->setApprovalStatus('draft');
+		$bot->setApprovedBy(null);
+		$bot->setApprovedAt(null);
+		$bot->setAllowedGroups(json_encode(['group-a', 'group-b']) ?: '[]');
+		$permissions = $this->createScopedPermissionService([], ['anna' => ['group-a'], 'ben' => ['group-b']]);
+		$service = $this->createBotService($this->botMapperFor($bot), $permissions);
+		$service->submitForApproval(7, 'owner');
+
+		$this->assertSame('pending', $service->approveBot(7, 'anna')->getApprovalStatus());
+		$this->assertSame('approved', $service->approveBot(7, 'ben')->getApprovalStatus());
+	}
+
+	public function testTheReviewListShowsEveryTeamAdminTheBotWithItsProgress(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$botMapper = $this->botMapperFor($bot);
+		$botMapper->method('findByApprovalStatus')->willReturn([$bot]);
+		$userManager = $this->createUserManagerWith(['alice' => 'Alice Schmidt', 'dave' => 'Dave Okafor']);
+		$service = $this->createBotService($botMapper, $this->twoTeamPermissions(), null, $userManager);
+		$service->submitForApproval(7, 'alice');
+		$service->approveBot(7, 'dave');
+
+		$forBob = $service->getPendingApprovals('bob');
+		$this->assertCount(1, $forBob);
+		$this->assertSame(['team-2'], $forBob[0]['reviewable_scope_ids']);
+		$this->assertCount(1, $forBob[0]['scope_approvals']);
+		$this->assertSame('team-1', $forBob[0]['scope_approvals'][0]['id']);
+		$this->assertSame('dave', $forBob[0]['scope_approvals'][0]['by']);
+		$this->assertSame('Dave Okafor', $forBob[0]['scope_approvals'][0]['by_name']);
+
+		// Dave keeps seeing the bot he already approved for his team, the administrator sees it too
+		$this->assertSame(['team-1'], $service->getPendingApprovals('dave')[0]['reviewable_scope_ids']);
+		$this->assertSame(['team-1', 'team-2'], $service->getPendingApprovals('admin')[0]['reviewable_scope_ids']);
+	}
+
+	public function testChangedSourcesRestartAReviewThatIsUnderWay(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+		$service->submitForApproval(7, 'alice');
+		$service->approveBot(7, 'dave');
+
+		$service->restartReviewAfterSourceChange(7, 'alice');
+
+		$this->assertSame('pending', $bot->getApprovalStatus());
+		$this->assertSame([], $bot->getScopeApprovalsArray());
+		$this->assertSame('pending', $service->approveBot(7, 'bob')->getApprovalStatus(), 'dave is asked again');
+	}
+
+	public function testChangedSourcesKeepTheOwnPartOfWhoeverChangedThem(): void {
+		$bot = $this->createDraftTeamBot('dave', ['team-1', 'team-2']);
+		$bot->setApprovalStatus('pending');
+		$bot->setScopeApprovalsArray(['team-1' => ['by' => 'dave', 'at' => 5], 'team-2' => ['by' => 'someone', 'at' => 6]]);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$service->restartReviewAfterSourceChange(7, 'dave');
+
+		$this->assertSame(['team-1'], array_keys($bot->getScopeApprovalsArray()));
+	}
+
+	public function testChangedSourcesDoNotTouchABotThatIsNotInAReviewByParts(): void {
+		foreach (['approved', 'draft', 'pending'] as $status) {
+			$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+			$bot->setApprovalStatus($status);
+			$botMapper = $this->createMock(BotMapper::class);
+			$botMapper->method('findById')->willReturn($bot);
+			$botMapper->expects($this->never())->method('update');
+			$botMapper->expects($this->once())->method('commitDecision');
+
+			$this->createBotService($botMapper, $this->twoTeamPermissions())->restartReviewAfterSourceChange(7, 'alice');
+
+			$this->assertSame($status, $bot->getApprovalStatus());
+		}
+	}
+
+	public function testADecisionLocksTheBotBeforeReadingItAndSavesInOneStep(): void {
+		$bot = $this->createDraftTeamBot('alice', ['team-1', 'team-2']);
+		$bot->setApprovalStatus('pending');
+		$calls = [];
+		$botMapper = $this->createMock(BotMapper::class);
+		$botMapper->method('beginDecision')->willReturnCallback(static function (int $id) use (&$calls): void {
+			$calls[] = 'begin ' . $id;
+		});
+		$botMapper->method('findById')->willReturnCallback(static function () use (&$calls, $bot): Bot {
+			$calls[] = 'read';
+			return $bot;
+		});
+		$botMapper->method('update')->willReturnCallback(static function (Bot $updated) use (&$calls): Bot {
+			$calls[] = 'write';
+			return $updated;
+		});
+		$botMapper->method('commitDecision')->willReturnCallback(static function () use (&$calls): void {
+			$calls[] = 'commit';
+		});
+		$botMapper->method('rollBackDecision')->willReturnCallback(static function () use (&$calls): void {
+			$calls[] = 'roll back';
+		});
+		$service = $this->createBotService($botMapper, $this->twoTeamPermissions());
+
+		$service->approveBot(7, 'dave');
+		$this->assertSame(['begin 7', 'read', 'write', 'commit'], $calls);
+
+		$calls = [];
+		$service->rejectBot(7, 'bob', 'No.');
+		$this->assertSame(['begin 7', 'read', 'write', 'commit'], $calls);
+
+		// A refused decision leaves nothing behind
+		$calls = [];
+		$bot->setApprovalStatus('pending');
+		try {
+			$service->approveBot(7, 'carol');
+			$this->fail('carol manages no team of the bot');
+		} catch (AuthorizationException) {
+			$this->assertSame(['begin 7', 'read', 'roll back'], $calls);
+		}
+	}
+
+	public function testMakingABotPersonalTakesEffectAtOnceAlsoWhileAChangeWaits(): void {
+		$bot = $this->createDraftTeamBot('dave', ['team-1']);
+		$bot->setApprovalStatus('pending');
+		$bot->setApprovedBy('dave');
+		$bot->setApprovedAt(100);
+		$bot->setPendingChangesArray([
+			'bot_name' => 'Team bot',
+			'system_prompt' => 'A waiting instruction.',
+			'visibility' => 'teams',
+			'allowed_groups' => json_encode([]),
+			'allowed_teams' => json_encode(['team-1', 'team-2']),
+		]);
+		$bot->setScopeApprovalsArray(['team-1' => ['by' => 'dave', 'at' => 5]]);
+		$service = $this->createBotService($this->botMapperFor($bot), $this->twoTeamPermissions());
+
+		$personal = $service->updateBot(id: 7, userId: 'dave', botName: 'Team bot', systemPrompt: 'An instruction.', visibility: 'personal');
+
+		// A waiting change to "personal" could be decided by nobody
+		$this->assertSame('personal', $personal->getApprovalStatus());
+		$this->assertSame('personal', $personal->getVisibility());
+		$this->assertFalse($personal->hasPendingChanges());
+		$this->assertNull($personal->getScopeApprovals());
+	}
+
+	/**
+	 * dave manages team-1, bob manages team-2, admin is a Nextcloud administrator;
+	 * alice and carol manage nothing.
+	 */
+	private function twoTeamPermissions(): PermissionService {
+		return $this->createScopedPermissionService(['admin'], [], ['dave' => ['team-1'], 'bob' => ['team-2']]);
+	}
+
+	/**
+	 * @param list<string> $teams
+	 */
+	private function createDraftTeamBot(string $owner, array $teams): Bot {
+		$bot = new Bot();
+		$bot->setId(7);
+		$bot->setUserId($owner);
+		$bot->setBotName('Team bot');
+		$bot->setMentionName('@team-bot');
+		$bot->setSystemPrompt('An instruction.');
+		$bot->setVisibility('teams');
+		$bot->setIsPublic(false);
+		$bot->setAllowedGroups(json_encode([]) ?: '[]');
+		$bot->setAllowedTeams(json_encode($teams) ?: '[]');
+		$bot->setApprovalStatus('draft');
+		$bot->setCreatedAt(10);
+		$bot->setUpdatedAt(10);
+
+		return $bot;
+	}
+
+	/**
+	 * A mapper that keeps one bot, the way the table would.
+	 */
+	private function botMapperFor(Bot $bot): BotMapper&\PHPUnit\Framework\MockObject\MockObject {
+		$botMapper = $this->createMock(BotMapper::class);
+		$botMapper->method('findById')->willReturn($bot);
+		$botMapper->method('update')->willReturnCallback(static fn (Bot $updated): Bot => $updated);
+
+		return $botMapper;
 	}
 
 	private function createApprovedBot(): Bot {

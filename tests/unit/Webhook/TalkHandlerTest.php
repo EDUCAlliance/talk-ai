@@ -26,16 +26,16 @@ use Psr\Log\LoggerInterface;
 
 class TalkHandlerTest extends TestCase {
 	public function testIncompleteResponsesKeepStatusWithoutDuplicateDelivery(): void {
-		foreach ([true, false] as $streamed) {
+		foreach ([[true, 'length'], [false, 'length'], [true, 'max_turns'], [false, 'max_turns']] as [$streamed, $reason]) {
 			$bot = new \OCA\EducAI\Db\Bot();
 			$bot->setId(7);
 			$room = new \OCA\EducAI\Db\ChatRoom();
 			$room->setOnboardingStatus('completed');
 			$answer = $streamed ? 'Partial answer. Output limit reached.' : 'No usable response. Output limit reached.';
 			$botService = $this->createMock(BotService::class);
-			$botService->expects($this->once())->method('processMessage')->willReturnCallback(function (...$arguments) use ($streamed, $answer): string {
+			$botService->expects($this->once())->method('processMessage')->willReturnCallback(function (...$arguments) use ($streamed, $answer, $reason): string {
 				$this->assertIsCallable($arguments[15]);
-				$arguments[15]('length');
+				$arguments[15]($reason);
 				if ($streamed) {
 					$arguments[5]($answer);
 				}
@@ -45,7 +45,9 @@ class TalkHandlerTest extends TestCase {
 			$onboarding->method('buildOnboardingContext')->willReturn('');
 			$trace = $this->createMock(TraceService::class);
 			$trace->method('startRun')->willReturn(90);
-			$trace->expects($this->once())->method('finishRun')->with(90, 'incomplete', 'Output limit reached (length)');
+			// The trace names the limit that was reached: the output of the model, or the steps of the request.
+			$trace->expects($this->once())->method('finishRun')
+				->with(90, 'incomplete', $reason === 'length' ? 'Output limit reached (length)' : 'Step limit reached (max_turns)');
 			$handler = $this->getMockBuilder(TalkHandler::class)->setConstructorArgs([
 				$botService,
 				$this->createMock(SettingsService::class),

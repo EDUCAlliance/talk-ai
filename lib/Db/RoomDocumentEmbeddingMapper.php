@@ -29,6 +29,46 @@ class RoomDocumentEmbeddingMapper extends QBMapper {
 	}
 
 	/**
+	 * The text of every chunk of a source in reading order, without loading the vectors.
+	 *
+	 * `offset` is the position of the chunk in the document, for chunks that recorded it.
+	 *
+	 * @return array<int,array{index:int,text:string,offset:?int}>
+	 */
+	public function findChunkTextsBySource(int $sourceId): array {
+		$qb = $this->db->getQueryBuilder();
+		$qb->select('chunk_id', 'chunk_text', 'metadata')
+			->from($this->getTableName())
+			->where($qb->expr()->eq('source_id', $qb->createNamedParameter($sourceId, IQueryBuilder::PARAM_INT)));
+
+		$result = $qb->executeQuery();
+		$chunks = [];
+		while (($row = $result->fetch()) !== false) {
+			$metadata = json_decode((string)($row['metadata'] ?? ''), true);
+			$metadata = is_array($metadata) ? $metadata : [];
+			$chunkId = (string)($row['chunk_id'] ?? '');
+			$separator = strrpos($chunkId, ':');
+			$suffix = $separator === false ? '' : substr($chunkId, $separator + 1);
+			if (ctype_digit($suffix)) {
+				$index = (int)$suffix;
+			} elseif (is_int($metadata['chunk_index'] ?? null) && $metadata['chunk_index'] >= 0) {
+				$index = $metadata['chunk_index'];
+			} else {
+				continue;
+			}
+			$chunks[] = [
+				'index' => $index,
+				'text' => (string)($row['chunk_text'] ?? ''),
+				'offset' => is_int($metadata['chunk_offset'] ?? null) && $metadata['chunk_offset'] >= 0 ? $metadata['chunk_offset'] : null,
+			];
+		}
+		$result->closeCursor();
+		usort($chunks, static fn (array $a, array $b): int => $a['index'] <=> $b['index']);
+
+		return $chunks;
+	}
+
+	/**
 	 * @return array<int,RoomDocumentEmbedding>
 	 */
 	public function findByBotRoomAndModel(int $botId, string $roomToken, string $embeddingModel): array {

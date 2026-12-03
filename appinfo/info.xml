@@ -22,7 +22,7 @@ Developed by EDUC — the European Digital UniverCity (its package id is educai)
 
 Funded by the European Union. Views and opinions expressed are however those of the author(s) only and do not necessarily reflect those of the European Union or the European Education and Culture Executive Agency (EACEA). Neither the European Union nor EACEA can be held responsible for them.
 	]]></description>
-    <version>3.0.2</version>
+    <version>3.1.0</version>
 	<licence>agpl</licence>
 	<author mail="nextcloud.apps@educalliance.eu" homepage="https://github.com/EDUCAlliance/talk-ai">Pascal Kienast</author>
 	<author>Giovanni Fonseca</author>
@@ -38,16 +38,6 @@ Funded by the European Union. Views and opinions expressed are however those of 
 	<dependencies>
 		<nextcloud min-version="32" max-version="35"/>
 	</dependencies>
-	<navigations>
-		<navigation>
-			<id>educai</id>
-			<name>Talk AI</name>
-			<route>educai.page.index</route>
-			<icon>app.svg</icon>
-			<type>link</type>
-		</navigation>
-	</navigations>
-
 	<settings>
 		<personal>OCA\EducAI\Settings\PersonalSettings</personal>
 		<personal-section>OCA\EducAI\Settings\PersonalSection</personal-section>
@@ -76,6 +66,7 @@ Funded by the European Union. Views and opinions expressed are however those of 
 		</install>
 		<post-migration>
 			<step>OCA\EducAI\Migration\RepairTalkWebhookUrl</step>
+			<step>OCA\EducAI\Migration\SyncBrandedMenuName</step>
 		</post-migration>
 	</repair-steps>
 </info>

@@ -28,6 +28,52 @@ use Psr\Log\LoggerInterface;
 class AgentExecutor {
 	/** Characters of one tool result the model receives; providers fit their output to it. */
 	public const TOOL_OUTPUT_LIMIT = 4000;
+	/**
+	 * Built-in tools that page through one document. They take `offset` and `limit` and return JSON with
+	 * `success`, `action` "read", `content`, `offset`, `total_length`, `returned_length`, `has_more` and
+	 * `next_offset`. Their results may be longer than TOOL_OUTPUT_LIMIT, within the read budget of the request.
+	 */
+	public const PAGED_READ_TOOLS = [
+		BuiltInToolProvider::TOOL_WIKI_READ_PAGE,
+		BuiltInToolProvider::TOOL_ROOM_READ,
+	];
+	/**
+	 * Characters of paged reads the model receives in one request. The default is what twelve turns of
+	 * TOOL_OUTPUT_LIMIT could deliver before, so a whole request does not grow; one read may use a third of it.
+	 */
+	public const DEFAULT_READ_OUTPUT_BUDGET = 48000;
+	public const MIN_READ_OUTPUT_BUDGET = 12000;
+	public const MAX_READ_OUTPUT_BUDGET = 480000;
+	private const READ_BUDGET_SHARE_PER_CALL = 3;
+	/** One read at the default and at the largest budget; paged read tools size their own limits with these. */
+	public const DEFAULT_READ_OUTPUT_LIMIT = 16000;
+	public const MAX_READ_OUTPUT_LIMIT = 160000;
+	/** Below this remainder a read could deliver little more than its own metadata. */
+	private const READ_OUTPUT_MINIMUM = 1000;
+	private const READ_BUDGET_EXHAUSTED_MESSAGE = 'Not executed: this request has already read as much text as one request allows. '
+		. 'Answer the user now with what you have read. If the task is not finished, say what is missing and name the '
+		. 'document or page and this offset, so that the user can ask you to continue from there.';
+	/**
+	 * Appended to the system prompt of the last turn, which is kept for the answer. The wording carries the
+	 * turn where `tool_choice` has no effect: without "plain text" a model that has called tools for many
+	 * turns calls one again.
+	 */
+	private const ANSWER_TURN_INSTRUCTIONS = "\n\n## Last Step Of This Request\n"
+		. "This request has used all its tool steps. A tool call in this reply would be discarded and the user would get no answer, "
+		. "so reply in plain text now with what you have gathered.\n"
+		. "If the task is not finished, say clearly what is done and what is still missing. If you were reading a document or a wiki page, "
+		. "name it and the `next_offset` to continue from, so that the user can ask you to go on.\n";
+	/**
+	 * Closes the last tool result the answer turn sees. Models follow the newest tool result more reliably than
+	 * the system prompt, and some providers ignore `tool_choice`.
+	 */
+	private const ANSWER_TURN_NOTICE = "\n\n[Step limit reached. No further tool call is possible in this request: a tool call now would be "
+		. "discarded and the user would get no answer. Reply to the user in plain text now.]";
+	/** What the model reads for the tool calls of a turn that ran into a limit on tool calls; none of them is executed. */
+	private const TOOL_LIMIT_REJECTIONS = [
+		'max_tool_calls' => ['tool_call_limit_reached', 'Not executed: this request has used all its tool calls.'],
+		'repetition_limit' => ['repeated_tool_call', 'Not executed: this request repeated a tool call without progress.'],
+	];
 	private const DEFAULT_MAX_TURNS = 12;
 	private const HARD_MAX_TURNS = 16;
 	private const DEFAULT_MAX_TOOL_CALLS = 24;
@@ -125,6 +171,12 @@ class AgentExecutor {
 			? $llmOptions['abort_callback']
 			: null;
 		$runControl = new AgentRunControl($maxWallClockSeconds, $abortCallback, $this->clock);
+		$readOutputBudget = $this->resolveReadOutputBudget($llmOptions['read_output_budget'] ?? null);
+		$reads = [
+			'limit' => intdiv($readOutputBudget, self::READ_BUDGET_SHARE_PER_CALL),
+			'remaining' => $readOutputBudget,
+			'delivered' => [],
+		];
 
 		try {
 			$runControl->assertCanContinue();
@@ -161,6 +213,7 @@ class AgentExecutor {
 			'max_tool_calls' => $maxToolCalls,
 			'max_provider_attempts' => $maxProviderAttempts,
 			'max_wall_clock_seconds' => $maxWallClockSeconds,
+			'read_output_budget' => $readOutputBudget,
 		]);
 
 		if (count($toolLoadout) > 0 && count($toolsForLlm) === 0) {
@@ -199,6 +252,7 @@ class AgentExecutor {
 		$finishReason = null;
 		$compatibilitySource = AgentTurn::COMPATIBILITY_NATIVE;
 		$rateLimitHeaders = [];
+		$toolLimitReached = null;
 
 		while (true) {
 			try {
@@ -247,92 +301,117 @@ class AgentExecutor {
 			}
 
 			$turnNumber = $logicalTurns + 1;
+			// The last turn is kept for the answer: a tool call there could never be followed by one. A limit
+			// on tool calls ends the tool use earlier, and the turn after it is the answer turn.
+			$answerTurn = $toolsForLlm !== [] && $maxTurns > 1 && ($turnNumber === $maxTurns || $toolLimitReached !== null);
+			$answerTurnReason = $toolLimitReached ?? 'max_turns';
+			$turnSystemPrompt = $answerTurn ? $systemPrompt . self::ANSWER_TURN_INSTRUCTIONS : $systemPrompt;
+			$turnMessages = $answerTurn ? $this->withAnswerTurnNotice($messages) : $messages;
 			$turnOptions = $requestOptions;
-			$turnOptions['tool_choice'] = $logicalTurns === 0 && $initialToolChoice !== null
-				? $initialToolChoice
-				: $toolChoice;
+			if ($answerTurn) {
+				$turnOptions['tool_choice'] = 'none';
+			} else {
+				$turnOptions['tool_choice'] = $logicalTurns === 0 && $initialToolChoice !== null
+					? $initialToolChoice
+					: $toolChoice;
+			}
 
 			$streamedAssistantDeltaEmitted = false;
-			try {
-				$this->recordLlmRequestTrace(
-					$traceRunId,
-					'agent_loop',
-					$systemPrompt,
-					$messages,
-					$model,
-					$turnOptions,
-					$onPartialResult !== null,
-					['turn' => $turnNumber]
-				);
-
-				if ($onPartialResult !== null) {
-					$turn = $this->llmClient->streamAgentTurn(
-						$systemPrompt,
-						$messages,
-						$knownToolNames,
-						static function (array $delta) use ($onPartialResult, &$streamedAssistantDeltaEmitted): void {
-							if (isset($delta['content']) && is_string($delta['content']) && $delta['content'] !== '') {
-								$streamedAssistantDeltaEmitted = true;
-								$onPartialResult($delta['content']);
-							}
-						},
+			$turn = null;
+			while ($turn === null) {
+				try {
+					$this->recordLlmRequestTrace(
+						$traceRunId,
+						'agent_loop',
+						$turnSystemPrompt,
+						$turnMessages,
 						$model,
-						$turnOptions
+						$turnOptions,
+						$onPartialResult !== null,
+						['turn' => $turnNumber] + ($answerTurn ? ['answer_turn' => true] : [])
 					);
-				} else {
-					$turn = $this->llmClient->sendAgentTurn(
-						$systemPrompt,
+
+					if ($onPartialResult !== null) {
+						$turn = $this->llmClient->streamAgentTurn(
+							$turnSystemPrompt,
+							$turnMessages,
+							$knownToolNames,
+							static function (array $delta) use ($onPartialResult, &$streamedAssistantDeltaEmitted): void {
+								if (isset($delta['content']) && is_string($delta['content']) && $delta['content'] !== '') {
+									$streamedAssistantDeltaEmitted = true;
+									$onPartialResult($delta['content']);
+								}
+							},
+							$model,
+							$turnOptions
+						);
+					} else {
+						$turn = $this->llmClient->sendAgentTurn(
+							$turnSystemPrompt,
+							$turnMessages,
+							$knownToolNames,
+							$model,
+							$turnOptions
+						);
+					}
+				} catch (AgentRunInterruptedException $e) {
+					return $this->buildInterruptedRunResult(
+						$e,
 						$messages,
-						$knownToolNames,
-						$model,
-						$turnOptions
+						$toolInvocations,
+						$finishReason,
+						$compatibilitySource,
+						$logicalTurns,
+						$providerAttemptBudget,
+						$rateLimitHeaders
+					);
+				} catch (ProviderAttemptBudgetExceededException $e) {
+					return $this->buildRunResult(
+						'budget_exhausted',
+						'provider_attempts',
+						'',
+						$messages,
+						$toolInvocations,
+						$finishReason,
+						$compatibilitySource,
+						$logicalTurns,
+						$providerAttemptBudget,
+						$rateLimitHeaders
+					);
+				} catch (\Throwable $e) {
+					if ($answerTurn && $turnOptions['tool_choice'] === 'none' && !$streamedAssistantDeltaEmitted
+						&& $providerAttemptBudget->getRemaining() > 0 && $this->isRejectedProviderRequest($e)) {
+						// `tool_choice: none` only backs up the instructions of the answer turn. A provider that
+						// does not accept the request gets the same turn again without it.
+						$this->logger->warning('EducAI: Provider rejected the answer turn, sending it again without tool_choice', [
+							'exception' => $e,
+							'trace_run_id' => $traceRunId,
+						]);
+						$turnOptions['tool_choice'] = null;
+						continue;
+					}
+
+					$contextOverflow = $e instanceof ContextLengthExceededException;
+					$this->logger->error('EducAI: Agent provider turn failed', ['exception' => $e]);
+					$this->traceService?->recordEvent($traceRunId, 'error', [
+						'status' => 'error',
+						'payload' => ['stage' => 'agent_loop', 'turn' => $turnNumber],
+						'error_message' => $contextOverflow ? ContextLengthExceededException::MESSAGE : 'Provider request failed',
+					]);
+
+					return $this->buildRunResult(
+						'error',
+						$contextOverflow ? ContextLengthExceededException::REASON : 'provider_error',
+						'',
+						$messages,
+						$toolInvocations,
+						$finishReason,
+						$compatibilitySource,
+						$logicalTurns,
+						$providerAttemptBudget,
+						$rateLimitHeaders
 					);
 				}
-			} catch (AgentRunInterruptedException $e) {
-				return $this->buildInterruptedRunResult(
-					$e,
-					$messages,
-					$toolInvocations,
-					$finishReason,
-					$compatibilitySource,
-					$logicalTurns,
-					$providerAttemptBudget,
-					$rateLimitHeaders
-				);
-			} catch (ProviderAttemptBudgetExceededException $e) {
-				return $this->buildRunResult(
-					'budget_exhausted',
-					'provider_attempts',
-					'',
-					$messages,
-					$toolInvocations,
-					$finishReason,
-					$compatibilitySource,
-					$logicalTurns,
-					$providerAttemptBudget,
-					$rateLimitHeaders
-				);
-			} catch (\Throwable $e) {
-				$contextOverflow = $e instanceof ContextLengthExceededException;
-				$this->logger->error('EducAI: Agent provider turn failed', ['exception' => $e]);
-				$this->traceService?->recordEvent($traceRunId, 'error', [
-					'status' => 'error',
-					'payload' => ['stage' => 'agent_loop', 'turn' => $turnNumber],
-					'error_message' => $contextOverflow ? ContextLengthExceededException::MESSAGE : 'Provider request failed',
-				]);
-
-				return $this->buildRunResult(
-					'error',
-					$contextOverflow ? ContextLengthExceededException::REASON : 'provider_error',
-					'',
-					$messages,
-					$toolInvocations,
-					$finishReason,
-					$compatibilitySource,
-					$logicalTurns,
-					$providerAttemptBudget,
-					$rateLimitHeaders
-				);
 			}
 
 			$logicalTurns++;
@@ -404,8 +483,8 @@ class AgentExecutor {
 			if ($toolCalls === []) {
 				if ($turn->isEmpty()) {
 					return $this->buildRunResult(
-						'error',
-						'empty_response',
+						$answerTurn ? 'budget_exhausted' : 'error',
+						$answerTurn ? $answerTurnReason : 'empty_response',
 						'',
 						$messages,
 						$toolInvocations,
@@ -421,9 +500,10 @@ class AgentExecutor {
 					$onPartialResult($text);
 				}
 
+				// An answer on the answer turn was written without the tools the model might still have wanted.
 				return $this->buildRunResult(
-					'completed',
-					'final_response',
+					$answerTurn ? 'incomplete' : 'completed',
+					$answerTurn ? $answerTurnReason : 'final_response',
 					$text,
 					$messages,
 					$toolInvocations,
@@ -435,11 +515,11 @@ class AgentExecutor {
 				);
 			}
 
-			$batchSize = count($toolCalls);
-			if ($toolCallCount + $batchSize > $maxToolCalls) {
+			if ($answerTurn) {
+				// The model called a tool all the same. Nothing is executed on the answer turn.
 				return $this->buildRunResult(
 					'budget_exhausted',
-					'max_tool_calls',
+					$answerTurnReason,
 					'',
 					$messages,
 					$toolInvocations,
@@ -450,51 +530,73 @@ class AgentExecutor {
 					$rateLimitHeaders
 				);
 			}
-			$toolCallCount += $batchSize;
 
+			$batchSize = count($toolCalls);
 			$preparedToolCalls = array_map(
 				fn (array $toolCall): array => $this->prepareToolCall($toolCall, $toolMap),
 				$toolCalls
 			);
-			$repetitionLimitReached = false;
 			$prospectiveToolBatches = $recentToolBatches;
-			$batchSignature = $this->buildToolCallBatchSignature($preparedToolCalls);
-			if ($batchSignature !== '') {
-				$prospectiveToolBatches[] = $batchSignature;
-				$batchThreshold = $this->toolExecutionPolicyService->loopThresholdForToolCalls($toolCalls, $toolMap);
-				$repetitionLimitReached = $this->countTrailingMatchingToolSignatures($prospectiveToolBatches) >= $batchThreshold;
-			}
-
 			$prospectiveToolCalls = $recentToolCalls;
-			foreach ($preparedToolCalls as $preparedToolCall) {
-				$callSignature = $this->buildToolCallBatchSignature([$preparedToolCall]);
-				if ($callSignature === '') {
-					continue;
+			$limitReached = null;
+			if ($toolCallCount + $batchSize > $maxToolCalls) {
+				$limitReached = 'max_tool_calls';
+			} else {
+				$toolCallCount += $batchSize;
+				$repetitionLimitReached = false;
+				$batchSignature = $this->buildToolCallBatchSignature($preparedToolCalls);
+				if ($batchSignature !== '') {
+					$prospectiveToolBatches[] = $batchSignature;
+					$batchThreshold = $this->toolExecutionPolicyService->loopThresholdForToolCalls($toolCalls, $toolMap);
+					$repetitionLimitReached = $this->countTrailingMatchingToolSignatures($prospectiveToolBatches) >= $batchThreshold;
 				}
-				$prospectiveToolCalls[] = $callSignature;
-				$callThreshold = $this->toolExecutionPolicyService->loopThresholdForToolCalls(
-					[$preparedToolCall['toolCall']],
-					$toolMap
-				);
-				if ($this->countTrailingMatchingToolSignatures($prospectiveToolCalls) >= $callThreshold) {
-					$repetitionLimitReached = true;
-					break;
+
+				foreach ($preparedToolCalls as $preparedToolCall) {
+					$callSignature = $this->buildToolCallBatchSignature([$preparedToolCall]);
+					if ($callSignature === '') {
+						continue;
+					}
+					$prospectiveToolCalls[] = $callSignature;
+					$callThreshold = $this->toolExecutionPolicyService->loopThresholdForToolCalls(
+						[$preparedToolCall['toolCall']],
+						$toolMap
+					);
+					if ($this->countTrailingMatchingToolSignatures($prospectiveToolCalls) >= $callThreshold) {
+						$repetitionLimitReached = true;
+						break;
+					}
+				}
+				if ($repetitionLimitReached) {
+					$limitReached = 'repetition_limit';
 				}
 			}
 
-			if ($repetitionLimitReached) {
-				return $this->buildRunResult(
-					'budget_exhausted',
-					'repetition_limit',
-					'',
-					$messages,
-					$toolInvocations,
-					$finishReason,
-					$compatibilitySource,
-					$logicalTurns,
-					$providerAttemptBudget,
-					$rateLimitHeaders
-				);
+			if ($limitReached !== null) {
+				if ($toolsForLlm === [] || $logicalTurns >= $maxTurns) {
+					// No turn is left for an answer, or there is no tool the model could be asked to leave alone.
+					return $this->buildRunResult(
+						'budget_exhausted',
+						$limitReached,
+						'',
+						$messages,
+						$toolInvocations,
+						$finishReason,
+						$compatibilitySource,
+						$logicalTurns,
+						$providerAttemptBudget,
+						$rateLimitHeaders
+					);
+				}
+
+				// None of these calls is executed. The model learns that, and the next turn is its answer.
+				[$rejectionCode, $rejectionMessage] = self::TOOL_LIMIT_REJECTIONS[$limitReached];
+				foreach ($toolCalls as $toolCall) {
+					$rejection = $this->rejectToolCall($toolCall, $rejectionCode, $rejectionMessage, $traceRunId);
+					$messages[] = $rejection['message'];
+					$toolInvocations[] = $rejection['invocation'];
+				}
+				$toolLimitReached = $limitReached;
+				continue;
 			}
 			$recentToolBatches = $prospectiveToolBatches;
 			$recentToolCalls = $prospectiveToolCalls;
@@ -522,7 +624,8 @@ class AgentExecutor {
 						$preparedToolCall,
 						$builtInTools,
 						$traceRunId,
-						$runControl
+						$runControl,
+						$reads
 					);
 				} catch (AgentRunInterruptedException $e) {
 					return $this->buildInterruptedRunResult(
@@ -549,6 +652,105 @@ class AgentExecutor {
 		}
 
 		return max(1, min($hardLimit, (int)$value));
+	}
+
+	/**
+	 * The conversation as the answer turn sees it. Only the request carries the notice: the messages of the
+	 * run keep the tool result as the tool returned it.
+	 *
+	 * @param array<int,array<string,mixed>> $messages
+	 * @return array<int,array<string,mixed>>
+	 */
+	private function withAnswerTurnNotice(array $messages): array {
+		$last = array_key_last($messages);
+		if ($last !== null && ($messages[$last]['role'] ?? null) === 'tool' && is_string($messages[$last]['content'] ?? null)) {
+			$messages[$last]['content'] .= self::ANSWER_TURN_NOTICE;
+		}
+
+		return $messages;
+	}
+
+	/**
+	 * A passage the model has already received in this request is not sent a second time: it gets the offset to
+	 * go on from. Models that ask for the same page several times in one turn would use up the read budget.
+	 * A document whose length has changed since is read as a new one.
+	 *
+	 * @param array<string,array{total:int,ranges:array<int,array{0:int,1:int}>}> $delivered Character ranges per
+	 *        document that were sent in this request, merged and sorted
+	 */
+	private function withoutRepeatedRead(string $toolName, string $output, array &$delivered): string {
+		$page = json_decode($output, true);
+		if (!is_array($page) || ($page['success'] ?? null) !== true || ($page['action'] ?? null) !== 'read'
+			|| !is_string($page['content'] ?? null) || !is_int($page['offset'] ?? null) || !is_int($page['total_length'] ?? null)) {
+			return $output;
+		}
+		$document = $page['document_id'] ?? $page['resolved_path'] ?? $page['path'] ?? null;
+		if (!is_int($document) && !is_string($document)) {
+			return $output;
+		}
+
+		$key = $toolName . ':' . $document;
+		$total = $page['total_length'];
+		$ranges = ($delivered[$key]['total'] ?? null) === $total ? $delivered[$key]['ranges'] : [];
+		$start = $page['offset'];
+		$end = $start + mb_strlen($page['content'], 'UTF-8');
+		foreach ($ranges as [$from, $to]) {
+			if ($start < $from || $start >= $to) {
+				continue;
+			}
+			$hasMore = $to < $total;
+			$page['content'] = '';
+			$page['returned_length'] = 0;
+			$page['has_more'] = $hasMore;
+			$page['next_offset'] = $hasMore ? $to : null;
+			$page['already_returned'] = 'Characters ' . $from . ' to ' . $to . ' of this text were returned earlier in this request and are not repeated. '
+				. ($hasMore ? 'Continue with offset=' . $to . '.' : 'There is no more text after them.');
+
+			return json_encode($page, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+		}
+		if ($end === $start) {
+			return $output;
+		}
+
+		$ranges[] = [$start, $end];
+		usort($ranges, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+		$merged = [];
+		foreach ($ranges as [$from, $to]) {
+			$last = count($merged) - 1;
+			if ($last >= 0 && $from <= $merged[$last][1]) {
+				$merged[$last][1] = max($merged[$last][1], $to);
+			} else {
+				$merged[] = [$from, $to];
+			}
+		}
+		$delivered[$key] = ['total' => $total, 'ranges' => $merged];
+
+		return $output;
+	}
+
+	/**
+	 * Whether the provider refused the request itself (HTTP 400, 422 or 501), as it does for a parameter it
+	 * does not support. Outages, timeouts and a context that is too long are not such a refusal.
+	 */
+	private function isRejectedProviderRequest(\Throwable $exception): bool {
+		for ($candidate = $exception; $candidate !== null; $candidate = $candidate->getPrevious()) {
+			if ($candidate instanceof ContextLengthExceededException) {
+				return false;
+			}
+			if (in_array($candidate->getCode(), [400, 422, 501], true)) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private function resolveReadOutputBudget(mixed $value): int {
+		if (!is_numeric($value)) {
+			return self::DEFAULT_READ_OUTPUT_BUDGET;
+		}
+
+		return max(self::MIN_READ_OUTPUT_BUDGET, min(self::MAX_READ_OUTPUT_BUDGET, (int)$value));
 	}
 
 	/**
@@ -758,6 +960,7 @@ class AgentExecutor {
 		array $builtInTools,
 		?int $traceRunId,
 		AgentRunControl $runControl,
+		array &$reads,
 	): array {
 		$toolCall = $preparedToolCall['toolCall'];
 		$callId = is_string($toolCall['id'] ?? null) ? $toolCall['id'] : '';
@@ -786,6 +989,26 @@ class AgentExecutor {
 
 		$isBuiltIn = isset($builtInTools[$toolName]);
 		$invokeName = is_string($toolContext['invokeName'] ?? null) ? $toolContext['invokeName'] : $toolName;
+		$readAllowance = null;
+		if ($isBuiltIn && in_array($toolName, self::PAGED_READ_TOOLS, true)) {
+			$readAllowance = min($reads['limit'], $reads['remaining']);
+			if ($readAllowance < self::READ_OUTPUT_MINIMUM) {
+				return $this->rejectToolCall(
+					$toolCall,
+					'read_budget_exhausted',
+					self::READ_BUDGET_EXHAUSTED_MESSAGE,
+					$traceRunId,
+					['offset' => is_numeric($arguments['offset'] ?? null) ? max(0, (int)$arguments['offset']) : 0]
+				);
+			}
+			// Content never needs more characters than its serialized form, so the allowance bounds the read.
+			$requestedLimit = is_numeric($arguments['limit'] ?? null) ? (int)$arguments['limit'] : 0;
+			$arguments['limit'] = $requestedLimit > 0 ? min($requestedLimit, $readAllowance) : $readAllowance;
+		}
+		if ((($toolContext['policy'] ?? [])['read_only'] ?? false) !== true) {
+			// This call may change what was read before: a read after it gets the passage again.
+			$reads['delivered'] = [];
+		}
 		$this->traceService?->recordToolCall($traceRunId, $toolName, $arguments, $callId);
 		$start = microtime(true);
 		$status = 'ok';
@@ -818,7 +1041,11 @@ class AgentExecutor {
 						$toolName
 					);
 			} else {
-				$output = $this->sanitizeOutput($result, $isBuiltIn && $toolName === BuiltInToolProvider::TOOL_WIKI_READ_PAGE, $isBuiltIn && $toolName === BuiltInToolProvider::TOOL_WIKI_SEARCH);
+				$output = $this->sanitizeOutput($result, $readAllowance, $isBuiltIn && $toolName === BuiltInToolProvider::TOOL_WIKI_SEARCH);
+				if ($readAllowance !== null) {
+					$output = $this->withoutRepeatedRead($toolName, $output, $reads['delivered']);
+					$reads['remaining'] = max(0, $reads['remaining'] - mb_strlen($output, 'UTF-8'));
+				}
 			}
 		} catch (AgentRunInterruptedException $e) {
 			throw $e;
@@ -1197,6 +1424,11 @@ class AgentExecutor {
 					}
 				}
 			}
+			// A tool may come with the assignment of another one instead of being assigned on its own.
+			if ($assignedName === null && is_string($toolDef['implied_by'] ?? null)
+				&& in_array($toolDef['implied_by'], $assignedBuiltInNames, true)) {
+				$assignedName = $toolDef['implied_by'];
+			}
 			if ($assignedName === null) {
 				continue;
 			}
@@ -1361,14 +1593,14 @@ class AgentExecutor {
 	/**
 	 * @param array<string,mixed> $result
 	 */
-	private function sanitizeOutput(array $result, bool $wikiPage = false, bool $wikiSearch = false): string {
+	private function sanitizeOutput(array $result, ?int $pagedReadLimit = null, bool $wikiSearch = false): string {
 		$textContent = $this->extractTextFromToolPayload($result);
 		if ($wikiSearch) {
 			return $this->sanitizeWikiSearchOutput($textContent ?? json_encode($result, JSON_THROW_ON_ERROR));
 		}
 		if ($textContent !== null) {
-			if ($wikiPage) {
-				return $this->sanitizeWikiPageOutput($textContent);
+			if ($pagedReadLimit !== null) {
+				return $this->sanitizePagedReadOutput($textContent, $pagedReadLimit);
 			}
 			return $this->truncateUtf8($textContent, self::TOOL_OUTPUT_LIMIT);
 		}
@@ -1426,15 +1658,19 @@ class AgentExecutor {
 	}
 
 	/** Keep pagination offsets aligned with the content actually sent to the model. */
-	private function sanitizeWikiPageOutput(string $text): string {
-		if (mb_strlen($text, 'UTF-8') <= self::TOOL_OUTPUT_LIMIT) {
+	private function sanitizePagedReadOutput(string $text, int $limit): string {
+		if (mb_strlen($text, 'UTF-8') <= $limit) {
 			return $text;
 		}
 		$page = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
+		if (is_array($page) && ($page['success'] ?? null) === true && is_string($page['action'] ?? null) && $page['action'] !== 'read') {
+			// Not a page of a document, for example the list of documents: an ordinary result.
+			return $this->truncateUtf8($text, self::TOOL_OUTPUT_LIMIT);
+		}
 		if (!is_array($page) || ($page['success'] ?? null) !== true || ($page['action'] ?? null) !== 'read'
 			|| !is_string($page['content'] ?? null) || !is_int($page['offset'] ?? null)
 			|| !is_int($page['total_length'] ?? null) || $page['offset'] < 0) {
-			throw new \RuntimeException('Wiki page cannot be represented within the tool output limit');
+			throw new \RuntimeException('Read result cannot be represented within the tool output limit');
 		}
 		$content = $page['content'];
 		$available = mb_strlen($content, 'UTF-8');
@@ -1449,15 +1685,15 @@ class AgentExecutor {
 		// makes no progress, or cut serialized JSON and silently skip unseen text.
 		$minimum = min(1, $available);
 		$best = $encode($minimum);
-		if (mb_strlen($best, 'UTF-8') > self::TOOL_OUTPUT_LIMIT) {
-			throw new \RuntimeException('Wiki page metadata exceeds the tool output limit');
+		if (mb_strlen($best, 'UTF-8') > $limit) {
+			throw new \RuntimeException('Read result metadata exceeds the tool output limit');
 		}
 		$low = $minimum;
 		$high = $available;
 		while ($low <= $high) {
 			$length = intdiv($low + $high, 2);
 			$candidate = $encode($length);
-			if (mb_strlen($candidate, 'UTF-8') <= self::TOOL_OUTPUT_LIMIT) {
+			if (mb_strlen($candidate, 'UTF-8') <= $limit) {
 				$best = $candidate;
 				$low = $length + 1;
 			} else {

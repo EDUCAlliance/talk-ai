@@ -82,7 +82,7 @@ Core tables use the `educai_` prefix in code and the configured Nextcloud databa
 
 `AgentExecutor` exposes OpenAI-style tool schemas to the model. It supports native tool calls plus fallback parsing for models that emit tool-call JSON or XML in text.
 
-The hard cap is `MAX_TOOL_ITERATIONS = 50`. A request can ask for a smaller cap, but not a larger one. This prevents runaway agent loops while keeping complex workflows possible.
+One request runs at most 12 model turns and 24 tool calls, within five minutes. The last turn is kept for the answer: the model is told to reply without a tool call, so a request that needs more steps still ends with an answer that says what is missing. See [steps of one request](webhook-limits.md#steps-of-one-request).
 
 For audio-only Talk messages with exactly one audio attachment and no image or document attachment, `BotService` passes an initial tool choice for `attachment_transcribe_audio`. The executor applies that preference to the first tool step only.
 

@@ -209,18 +209,18 @@ class WikiServiceTest extends TestCase {
 		$root = new InMemoryRootFolder();
 		$bot = $this->createBot('alice', '@studybot', 'personal');
 		$service = $this->createService($root, $bot);
-		$content = str_repeat('a', 3600);
+		$content = str_repeat('a', 16600);
 
 		$service->writePage(42, 'pages/long.md', $content, 'create');
 		$read = $service->readPage(42, 'pages/long.md');
 
 		$this->assertSame(0, $read['offset']);
-		$this->assertSame(3000, $read['limit']);
-		$this->assertSame(3000, $read['returned_length']);
-		$this->assertSame(3600, $read['total_length']);
+		$this->assertSame(AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT, $read['limit']);
+		$this->assertSame(16000, $read['returned_length']);
+		$this->assertSame(16600, $read['total_length']);
 		$this->assertTrue($read['has_more']);
-		$this->assertSame(3000, $read['next_offset']);
-		$this->assertSame(str_repeat('a', 3000), $read['content']);
+		$this->assertSame(16000, $read['next_offset']);
+		$this->assertSame(str_repeat('a', 16000), $read['content']);
 	}
 
 	public function testReadPageSupportsOffsetAndLimit(): void {
@@ -259,12 +259,13 @@ class WikiServiceTest extends TestCase {
 		$bot = $this->createBot('alice', '@studybot', 'personal');
 		$service = $this->createService($root, $bot);
 
-		$service->writePage(42, 'pages/long.md', str_repeat('b', 4000), 'create');
+		$service->writePage(42, 'pages/long.md', str_repeat('b', AgentExecutor::MAX_READ_OUTPUT_LIMIT + 500), 'create');
 		$capped = $service->readPage(42, 'pages/long.md', 0, 999999);
 		$normalized = $service->readPage(42, 'pages/long.md', -50, -10);
 
-		$this->assertSame(3500, $capped['limit']);
-		$this->assertSame(3500, $capped['returned_length']);
+		// The agent decides how much of a page one request receives; the wiki only bounds a single read.
+		$this->assertSame(AgentExecutor::MAX_READ_OUTPUT_LIMIT, $capped['limit']);
+		$this->assertSame(AgentExecutor::MAX_READ_OUTPUT_LIMIT, $capped['returned_length']);
 		$this->assertSame(0, $normalized['offset']);
 		$this->assertSame(1, $normalized['limit']);
 		$this->assertSame(1, $normalized['returned_length']);
@@ -299,8 +300,8 @@ class WikiServiceTest extends TestCase {
 			$page = $service->readPage(42, 'pages/escaped.md', $offset);
 			// The actual built-in provider wraps this JSON as an MCP text block.
 			$text = json_encode($page, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
-			$output = $sanitize->invoke($executor, ['content' => [['type' => 'text', 'text' => $text]]], true);
-			$this->assertLessThanOrEqual(4000, mb_strlen($output, 'UTF-8'));
+			$output = $sanitize->invoke($executor, ['content' => [['type' => 'text', 'text' => $text]]], AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT);
+			$this->assertLessThanOrEqual(AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT, mb_strlen($output, 'UTF-8'));
 			$delivered = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
 			$length = mb_strlen($delivered['content'], 'UTF-8');
 			$this->assertSame($length, $delivered['returned_length']);
@@ -321,11 +322,11 @@ class WikiServiceTest extends TestCase {
 	/** @return array<string,array{string}> */
 	public static function escapedWikiPages(): array {
 		return [
-			'quotes' => [str_repeat('"', 7000)],
-			'backslashes' => [str_repeat('\\', 7000)],
-			'control characters' => [str_repeat("a\x01\n\t", 2000)],
-			'Unicode and escapes' => [str_repeat("🐈ä\"\\", 2000)],
-			'ordinary ASCII' => [str_repeat('abc', 2500)],
+			'quotes' => [str_repeat('"', 28000)],
+			'backslashes' => [str_repeat('\\', 28000)],
+			'control characters' => [str_repeat("a\x01\n\t", 8000)],
+			'Unicode and escapes' => [str_repeat("🐈ä\"\\", 8000)],
+			'ordinary ASCII' => [str_repeat('abc', 12000)],
 		];
 	}
 

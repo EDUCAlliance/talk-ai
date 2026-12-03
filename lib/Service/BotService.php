@@ -17,6 +17,8 @@ use OCA\EducAI\Db\ConversationMapper;
 use OCA\EducAI\Db\EmbeddingMapper;
 use OCA\EducAI\Db\Tool;
 use OCA\EducAI\Db\ToolMapper;
+use OCA\EducAI\Exception\AgentBudgetExhaustedException;
+use OCA\EducAI\Exception\AgentRunInterruptedException;
 use OCA\EducAI\Exception\AuthorizationException;
 use OCA\EducAI\Exception\ContextLengthExceededException;
 use OCA\EducAI\Exception\ModelNotReleasedException;
@@ -52,6 +54,9 @@ class BotService {
 	public const TEMPERATURE_NOT_PROVIDED = '__educai_temperature_not_provided__';
 	private const AI_SERVICE_UNAVAILABLE_MESSAGE = "Sorry, I'm having trouble connecting to the AI service right now. Please try again later.";
 	private const CONTEXT_LIMIT_MESSAGE = "This request is too large for the model's context window. Please shorten your message, reduce the conversation context, or choose a model with a larger context window.";
+	private const STEP_LIMIT_NOTICE = 'Response possibly incomplete: step limit for one request reached. Ask me to continue if something is missing.';
+	private const STEP_LIMIT_MESSAGE = 'I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages.';
+	private const TIME_LIMIT_MESSAGE = 'I could not finish this request: it took longer than one request may run. Please ask for a smaller part, or try again.';
 
 	private BotMapper $botMapper;
 	private ConversationMapper $conversationMapper;
@@ -227,11 +232,37 @@ class BotService {
 				)
 			));
 			$botData['can_edit'] = true;
+			$botData['scope_approvals'] = $this->describeScopeApprovals($bot);
 
 			$result[] = $botData;
 		}
 
 		return $result;
+	}
+
+	/**
+	 * The groups or teams that already approved a waiting bot, with the name of
+	 * who approved, for the lists that show the progress of a review.
+	 *
+	 * @return list<array{id: string, by: string, by_name: string, at: int}> empty when nothing is approved yet
+	 */
+	private function describeScopeApprovals(Bot $bot): array {
+		if (($bot->getApprovalStatus() ?? 'approved') !== 'pending') {
+			return [];
+		}
+
+		$units = $this->permissionService->getReviewUnitIds($bot);
+		$list = [];
+		foreach ($bot->getScopeApprovalsList() as $approval) {
+			if (!in_array($approval['id'], $units, true)) {
+				continue;
+			}
+			$reviewer = $this->userManager->get($approval['by']);
+			$approval['by_name'] = $reviewer !== null ? $reviewer->getDisplayName() : $approval['by'];
+			$list[] = $approval;
+		}
+
+		return $list;
 	}
 
 	/**
@@ -477,7 +508,9 @@ class BotService {
 		$selfApprovalBlocked = $bot->getUserId() === $userId && $targetVisibility !== 'personal';
 
 		// Already-versioned updates must stay in pending_changes so the approved version remains live.
-		$storePending = $bot->hasPendingChanges()
+		// Making the bot personal needs no approval and takes effect at once, also while a change
+		// waits: a waiting change to "personal" could be approved or rejected by nobody.
+		$storePending = ($bot->hasPendingChanges() && $targetVisibility !== 'personal')
 			|| ($originalStatus === 'approved' && (!$canPublishTargetScope || $selfApprovalBlocked));
 
 		if ($storePending) {
@@ -504,6 +537,8 @@ class BotService {
 			$bot->setRejectionReason(null);
 			$bot->setTestingEnabledBy(null);
 			$bot->setUpdatedAt(time());
+			// A changed submission is reviewed again by every group or team.
+			$this->startScopeApprovals($bot, $userId, time());
 
 			$bot = $this->botMapper->update($bot);
 
@@ -529,6 +564,8 @@ class BotService {
 		$isNewPendingBot = $originalStatus === 'pending'
 			&& !$bot->hasPendingChanges()
 			&& $bot->getApprovedAt() === null;
+		// Approvals of single groups or teams belong to the version that was reviewed.
+		$bot->setScopeApprovals(null);
 
 		// Recalculate status for direct updates so transitions such as
 		// personal -> groups/teams/global do not get stuck in 'personal'.
@@ -553,6 +590,7 @@ class BotService {
 			$bot->setRejectionReason(null);
 			$bot->setTestingEnabledBy(null);
 			$bot->clearPendingChanges();
+			$this->startScopeApprovals($bot, $userId, $now);
 		} elseif ($canPublishTargetScope) {
 			$bot->setApprovalStatus('approved');
 			$bot->setSubmittedAt(null);
@@ -684,8 +722,75 @@ class BotService {
 		$bot->setApprovalStatus('pending');
 		$bot->setSubmittedAt(time());
 		$bot->setUpdatedAt(time());
+		$this->startScopeApprovals($bot, $userId, time());
 
 		return $this->botMapper->update($bot);
+	}
+
+	/**
+	 * A submission starts without approvals. When the person who submits manages
+	 * some of the groups or teams, but not all, those count as approved: they
+	 * could publish there themselves, and the others still review the bot.
+	 *
+	 * Somebody who manages every group or team approves their own submission
+	 * under "To review", as before.
+	 */
+	private function startScopeApprovals(Bot $bot, string $submitterId, int $now): void {
+		$bot->setScopeApprovals(null);
+
+		$units = $this->permissionService->getReviewUnitIds($bot);
+		$own = $this->permissionService->getReviewableUnitIds($submitterId, $bot);
+		if ($own === [] || count($own) === count($units)) {
+			return;
+		}
+
+		$bot->setScopeApprovalsArray(array_fill_keys($own, ['by' => $submitterId, 'at' => $now]));
+	}
+
+	/**
+	 * The knowledge sources are part of what reviewers read. When they change
+	 * while the bot waits, approvals of single groups or teams no longer cover
+	 * the bot, so the review starts again for everybody.
+	 */
+	public function restartReviewAfterSourceChange(int $botId, string $actorId): void {
+		$this->botMapper->beginDecision($botId);
+		try {
+			$bot = $this->botMapper->findById($botId);
+			if (($bot->getApprovalStatus() ?? 'approved') === 'pending' && $bot->getScopeApprovalsArray() !== []) {
+				$this->startScopeApprovals($bot, $actorId, time());
+				$bot->setUpdatedAt(time());
+				$this->botMapper->update($bot);
+			}
+			$this->botMapper->commitDecision();
+		} catch (\Throwable $e) {
+			$this->botMapper->rollBackDecision();
+			throw $e;
+		}
+	}
+
+	/**
+	 * Notes that the reviewer approves the waiting submission for the groups or
+	 * teams they manage.
+	 *
+	 * @return bool whether every group or team has approved now. Always true for
+	 *              a bot for everyone and for a Nextcloud administrator, who
+	 *              decides for all of them.
+	 */
+	private function addScopeApprovals(Bot $bot, string $reviewerId, int $now): bool {
+		$units = $this->permissionService->getReviewUnitIds($bot);
+		$reviewable = $this->permissionService->getReviewableUnitIds($reviewerId, $bot);
+		if ($units === [] || count($reviewable) === count($units)) {
+			return true;
+		}
+
+		// Only approvals for a group or team that is still part of the submission count.
+		$approvals = array_intersect_key($bot->getScopeApprovalsArray(), array_flip($units));
+		foreach ($reviewable as $id) {
+			$approvals[$id] ??= ['by' => $reviewerId, 'at' => $now];
+		}
+		$bot->setScopeApprovalsArray($approvals);
+
+		return count($approvals) === count($units);
 	}
 
 	/**
@@ -693,12 +798,31 @@ class BotService {
 	 * If bot has pending changes, apply them to actual fields.
 	 * User must have approval rights.
 	 *
+	 * A bot for several groups or teams goes live when each of them has
+	 * approved. Until then the call only notes the reviewer's part, and the bot
+	 * keeps waiting (approval_status stays "pending").
+	 *
 	 * @param int $botId
 	 * @param string $approverId
 	 * @return Bot
 	 * @throws Exception
 	 */
 	public function approveBot(int $botId, string $approverId): Bot {
+		// Decisions about one bot run one after the other, each on the bot as it is then:
+		// otherwise an approval could land on a version that was changed in the meantime.
+		$this->botMapper->beginDecision($botId);
+		try {
+			$bot = $this->approveLockedBot($botId, $approverId);
+			$this->botMapper->commitDecision();
+
+			return $bot;
+		} catch (\Throwable $e) {
+			$this->botMapper->rollBackDecision();
+			throw $e;
+		}
+	}
+
+	private function approveLockedBot(int $botId, string $approverId): Bot {
 		$bot = $this->botMapper->findById($botId);
 		if (!$this->permissionService->canApproveBot($approverId, $bot)) {
 			throw new AuthorizationException('You do not have permission to approve this bot');
@@ -732,6 +856,12 @@ class BotService {
 			$publishedBefore ? $liveVisibility : null,
 			is_string($pendingVisibility) && $pendingVisibility !== '' ? $pendingVisibility : $liveVisibility
 		);
+		if (!$this->addScopeApprovals($bot, $approverId, $now)) {
+			$bot->setUpdatedAt($now);
+
+			return $this->botMapper->update($bot);
+		}
+
 		if ($pendingChanges !== null) {
 			$bot->applyPendingChanges();
 
@@ -746,6 +876,7 @@ class BotService {
 		$bot->setApprovedAt($now);
 		$bot->setRejectionReason(null);
 		$bot->setTestingEnabledBy(null);
+		$bot->setScopeApprovals(null);
 		$bot->setUpdatedAt($now);
 
 		return $this->botMapper->update($bot);
@@ -764,6 +895,19 @@ class BotService {
 	 * @throws Exception
 	 */
 	public function rejectBot(int $botId, string $rejecterId, ?string $reason = null): Bot {
+		$this->botMapper->beginDecision($botId);
+		try {
+			$bot = $this->rejectLockedBot($botId, $rejecterId, $reason);
+			$this->botMapper->commitDecision();
+
+			return $bot;
+		} catch (\Throwable $e) {
+			$this->botMapper->rollBackDecision();
+			throw $e;
+		}
+	}
+
+	private function rejectLockedBot(int $botId, string $rejecterId, ?string $reason): Bot {
 		$bot = $this->botMapper->findById($botId);
 		if (!$this->permissionService->canApproveBot($rejecterId, $bot)) {
 			throw new AuthorizationException('You do not have permission to reject this bot');
@@ -794,6 +938,7 @@ class BotService {
 		$bot->setSubmittedAt(null);
 		$bot->setRejectionReason($reason);
 		$bot->setTestingEnabledBy(null);
+		$bot->setScopeApprovals(null);
 		$bot->setUpdatedAt(time());
 
 		$this->logger->info('Bot rejected', [
@@ -830,6 +975,9 @@ class BotService {
 
 			$botData = $bot->jsonSerialize();
 			$botData['review_target'] = $this->buildReviewTarget($bot);
+			$botData['scope_approvals'] = $this->describeScopeApprovals($bot);
+			// The groups or teams this reviewer decides for. A Nextcloud administrator decides for all.
+			$botData['reviewable_scope_ids'] = $this->permissionService->getReviewableUnitIds($userId, $bot);
 			// Counterpart of review_target.tools, so the review can show which tools change
 			$botData['live_tools'] = $this->buildToolDisplayEntries($this->resolveToolLoadout($bot, false));
 
@@ -1114,7 +1262,8 @@ class BotService {
 		}
 		if ($attachmentSummary['has_room_documents'] && $hasRoomDocumentTool) {
 			$systemPrompt .= "\n\n## Current Room Document Context\n";
-			$systemPrompt .= "This Talk room contains uploaded room-scoped documents for the current bot. When the user refers to files uploaded in this chat, search them with `room_search_documents` before answering.\n";
+			$systemPrompt .= "This Talk room contains uploaded room-scoped documents for the current bot. When the user refers to files uploaded in this chat, look into them before answering.\n";
+			$systemPrompt .= "For a task on a whole document (summarize, review, translate, rewrite or improve it), read it in order with `room_read_document`. For a specific question, search it with `room_search_documents`, which returns excerpts only.\n";
 			$systemPrompt .= 'Available room-document attachments from the current turn: ' . implode(', ', $attachmentSummary['document_names']) . ".\n";
 		}
 		if ($hasRoomImageTool) {
@@ -1129,7 +1278,7 @@ class BotService {
 			$systemPrompt .= "You have access to a knowledge base with indexed documents. Use it when it is relevant to the user's requested scope:\n\n";
 			if ($attachmentSummary['has_room_documents'] && $hasRoomDocumentTool) {
 				$systemPrompt .= "1. **Respect explicit scope**: If the user explicitly requests a different source or tool and does not ask about these documents, follow that request without calling a document-search tool.\n";
-				$systemPrompt .= "2. **Prefer room documents first**: If the question is about files uploaded in the current Talk chat, call `room_search_documents` first.\n";
+				$systemPrompt .= "2. **Prefer room documents first**: If the question is about files uploaded in the current Talk chat, call `room_search_documents` or `room_read_document` first.\n";
 				$systemPrompt .= "3. **Use the global KB for bot knowledge**: For the bot's permanent knowledge base, call `rag_search_documents`.\n";
 				$systemPrompt .= "4. **Do not guess about documents**: Search before answering when the answer should come from uploaded documents.\n";
 				$systemPrompt .= "5. **How to search**: Convert the user's question into search keywords.\n";
@@ -1241,6 +1390,7 @@ class BotService {
 					'bot_id' => $effectiveBot->getId(),
 					'built_in_tools' => $builtInToolLoadout,
 					'trace_run_id' => $traceRunId,
+					'read_output_budget' => $this->settingsService->getAgentReadOutputBudget(),
 				], static fn ($value) => $value !== null);
 				$agentOptions['on_tool_progress'] = $toolProgress;
 
@@ -1302,21 +1452,44 @@ class BotService {
 						'status' => 'incomplete',
 						'payload' => ['finish_reason' => 'length', 'visible_content' => false],
 					]);
-					return $this->translateOutputLimitMessage(
+					return $this->translateNotice(
 						'The model reached its output limit without a usable response. Ask for a shorter answer or contact your administrator to increase the output limit.',
 						$userId
 					);
 				}
-				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateOutputLimitMessage(
+				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateNotice(
 					'Response incomplete: output limit reached.',
 					$userId
 				) . '_';
 			}
 
-			if ($agentStatus !== 'completed' && !$incomplete) {
+			// A run that reaches a limit on its steps ends with a turn that answers without tools (see
+			// AgentExecutor). Whatever the model wrote there is the answer, with a note about the limit.
+			$stepLimited = $agentStatus === 'incomplete'
+				&& in_array($terminalReason, ['max_turns', 'max_tool_calls', 'repetition_limit'], true)
+				&& trim($assistantMessage) !== '';
+			if ($stepLimited) {
+				$discardAssistantBuffer();
+				if ($onIncomplete !== null) {
+					try {
+						$onIncomplete($terminalReason);
+					} catch (\Throwable $statusCallbackError) {
+						$this->logger->warning('Failed to propagate incomplete response status', [
+							'trace_run_id' => $traceRunId,
+							'exception' => $statusCallbackError,
+						]);
+					}
+				}
+				$assistantMessage = rtrim($assistantMessage) . "\n\n_" . $this->translateNotice(self::STEP_LIMIT_NOTICE, $userId) . '_';
+			}
+
+			if ($agentStatus !== 'completed' && !$incomplete && !$stepLimited) {
 				$discardAssistantBuffer();
 				if ($terminalReason === ContextLengthExceededException::REASON) {
 					throw new ContextLengthExceededException();
+				}
+				if ($agentStatus === 'budget_exhausted' || in_array($terminalReason, ['max_turns', 'max_tool_calls', 'repetition_limit'], true)) {
+					throw new AgentBudgetExhaustedException($terminalReason);
 				}
 				throw new Exception('Agent execution terminated: ' . $terminalReason);
 			}
@@ -1379,12 +1552,12 @@ class BotService {
 			]);
 
 			$this->traceService?->recordEvent($traceRunId, 'assistant_response', [
-				'status' => $incomplete ? 'incomplete' : 'ok',
+				'status' => $incomplete || $stepLimited ? 'incomplete' : 'ok',
 				'payload' => [
 					'bot_id' => $effectiveBot->getId(),
 					'finish_reason' => $agentResult['finishReason'] ?? null,
 					'tool_invocations' => count($toolInvocations),
-				],
+				] + ($stepLimited ? ['terminal_reason' => $terminalReason] : []),
 				'result' => [
 					'content' => $assistantMessage,
 				],
@@ -1434,10 +1607,24 @@ class BotService {
 				}
 			}
 
-			return $e instanceof ContextLengthExceededException
-				? self::CONTEXT_LIMIT_MESSAGE
-				: self::AI_SERVICE_UNAVAILABLE_MESSAGE;
+			if ($e instanceof ContextLengthExceededException) {
+				return self::CONTEXT_LIMIT_MESSAGE;
+			}
+			if ($e instanceof AgentBudgetExhaustedException) {
+				return $this->budgetExhaustedMessage($e->getReason(), $userId);
+			}
+
+			return self::AI_SERVICE_UNAVAILABLE_MESSAGE;
 		}
+	}
+
+	/** What the user reads when a run ended at a limit without an answer. Only provider trouble is "unavailable". */
+	private function budgetExhaustedMessage(string $reason, string $userId): string {
+		return match ($reason) {
+			'max_turns', 'max_tool_calls', 'repetition_limit' => $this->translateNotice(self::STEP_LIMIT_MESSAGE, $userId),
+			AgentRunInterruptedException::REASON_WALL_CLOCK => $this->translateNotice(self::TIME_LIMIT_MESSAGE, $userId),
+			default => self::AI_SERVICE_UNAVAILABLE_MESSAGE,
+		};
 	}
 
 	/**
@@ -1541,7 +1728,7 @@ class BotService {
 		return $result['text'];
 	}
 
-	private function translateOutputLimitMessage(string $message, string $userId): string {
+	private function translateNotice(string $message, string $userId): string {
 		if ($this->l10nFactory === null) {
 			return $message;
 		}
@@ -2113,7 +2300,7 @@ class BotService {
 	 * @param array<int,string> $teamIds
 	 * @return array<int,string>
 	 */
-	private function resolveTeamDisplayNames(array $teamIds): array {
+	private function resolveTeamDisplayNames(array $teamIds, bool $alsoForNonMembers = false): array {
 		if ($teamIds === []) {
 			return [];
 		}
@@ -2126,7 +2313,9 @@ class BotService {
 		foreach ($teamIds as $teamId) {
 			$displayName = '';
 			try {
-				$circle = \OCA\Circles\Api\v1\Circles::detailsCircle($teamId);
+				$circle = $alsoForNonMembers
+					? $this->findTeamWithoutMembership($teamId)
+					: \OCA\Circles\Api\v1\Circles::detailsCircle($teamId);
 				if (method_exists($circle, 'getDisplayName')) {
 					$displayName = (string)$circle->getDisplayName();
 				}
@@ -2144,6 +2333,27 @@ class BotService {
 		}
 
 		return $names;
+	}
+
+	/**
+	 * Looks a team up for somebody who need not be a member: a reviewer decides
+	 * for one team of a bot and reads the names of its other teams.
+	 *
+	 * The lookup of the Teams app is tied to the user it was last asked about, so
+	 * it runs in a session without a user, which is closed again right away.
+	 */
+	private function findTeamWithoutMembership(string $teamId): object {
+		if (!class_exists('\\OCA\\Circles\\CirclesManager')) {
+			return \OCA\Circles\Api\v1\Circles::detailsCircle($teamId, true);
+		}
+
+		$manager = \OCP\Server::get(\OCA\Circles\CirclesManager::class);
+		$manager->startSuperSession();
+		try {
+			return $manager->getCircle($teamId);
+		} finally {
+			$manager->stopSession();
+		}
 	}
 
 	/**
@@ -2498,7 +2708,8 @@ class BotService {
 			'visibility' => $this->normalizeVisibilityValue($targetBot->getVisibility(), $targetBot->getIsPublic()),
 			'allowed_groups' => $this->decodeIdList($targetBot->getAllowedGroups()),
 			'allowed_teams' => $allowedTeamIds,
-			'allowed_team_names' => $this->resolveTeamDisplayNames($allowedTeamIds),
+			// A reviewer decides for one team of the bot and has to read the names of the others as well.
+			'allowed_team_names' => $this->resolveTeamDisplayNames($allowedTeamIds, true),
 			'rag_enabled' => $targetBot->getRagEnabled(),
 			'allow_guests' => $targetBot->getAllowGuests(),
 			'onboarding_questions' => $targetBot->getOnboardingQuestionsArray(),

@@ -43,7 +43,17 @@ Talk AI supports four visibility scopes:
 - `teams`: visible to selected Nextcloud teams
 - `global`: visible to all users
 
-Personal bots do not need approval. Shared bots can move through draft, pending, and approved states. Users with scope rights can review pending bots for the groups or teams they manage. The approved version stays live while an update waits for review.
+Personal bots do not need approval. Shared bots can move through draft, pending, and approved states. The approved version stays live while an update waits for review.
+
+Who reviews a waiting bot:
+
+- A bot for everyone: Nextcloud administrators.
+- A bot for a group: the admins of that group. A bot for a team: its moderators, admins and owner.
+- A bot for several groups or teams is approved part by part: one admin of each group or team approves for it, and the bot goes live when all of them have. A reviewer who manages several of them approves for all of those at once. Groups or teams the submitter manages count as approved when the bot is submitted; somebody who manages all of them approves the submission under "To review".
+- Nextcloud administrators can review every shared bot and decide for all of its groups or teams at once.
+- Any of these reviewers can reject the submission. A changed submission is reviewed again by every group or team, also when only its knowledge sources changed.
+
+Publishing without a review stays stricter: a user publishes a bot directly only when they manage every group or team it is for.
 
 Each scope has its own colour, one of the four of the EDUC logo: violet for personal, green for groups, orange for teams and pink for global. The colour always comes with an icon and the words.
 
@@ -108,6 +118,8 @@ When Docling is enabled, Talk AI can also ingest PDF, Office documents, and supp
 
 When users upload documents in a Talk room, Talk AI can index and search those current-room documents through the `room_search_documents` built-in tool. This keeps room files separate from long-lived bot RAG sources.
 
+The search returns the best-matching excerpts. For a task on a whole file (summarizing, reviewing, translating, rewriting or improving it) the bot reads the document in order with `room_read_document`, in pages like a wiki page. Both tools belong to the capability "Read documents in chat": a bot that has the search also has the reader. It reads the text that was indexed for the search, so it reaches the same documents and nothing else.
+
 ### Personal Markdown Wiki
 
 Personal bots can use a persistent Markdown wiki. The wiki can live in the user's files under `Talk AI/Personal Wikis/<bot-slug>` or in an editable Collectives space.
@@ -125,7 +137,7 @@ Each wiki root has an `index.md` page with an `Existing Files` section. Talk AI 
 
 The queued sync ignores the managed root files `index.md`, `log.md`, and `schema.md`, skips hidden paths, and tracks Markdown, text, and JSON content. This works for normal personal-file wikis and Collectives-backed wikis without depending on localized folder names such as `Collectives` or `Kollektive`.
 
-`wiki_read_page` returns UTF-8 character pagination metadata: `offset`, `limit`, `returned_length`, `total_length`, `has_more`, and `next_offset`. The default read limit is 3000 characters and the server caps requests at 3500 characters so tool output stays below the agent-loop truncation limit. If a read response has `has_more=true`, the bot should continue with `offset=next_offset` before finishing an incomplete review, or tell the user the page path and `next_offset` needed to continue later.
+`wiki_read_page` returns UTF-8 character pagination metadata: `offset`, `limit`, `returned_length`, `total_length`, `has_more`, and `next_offset`. One read returns up to 16,000 characters, and all reads of one request together up to 48,000 (see [reading wiki pages and uploaded documents](webhook-limits.md#reading-wiki-pages-and-uploaded-documents)). If a read response has `has_more=true`, the bot should continue with `offset=next_offset` before finishing an incomplete review, or tell the user the page path and `next_offset` needed to continue later.
 
 ## Tools
 
@@ -137,6 +149,7 @@ Built-in tools run in the app:
 
 - `rag_search_documents`
 - `room_search_documents`
+- `room_read_document` (comes with `room_search_documents`)
 - `attachment_analyze_image`
 - `attachment_transcribe_audio`
 - `wiki_search`

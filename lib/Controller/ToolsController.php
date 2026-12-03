@@ -109,6 +109,10 @@ class ToolsController extends Controller {
             $builtInTools = $this->toolProviderRegistry->getAvailableTools();
             $assignableApiTools = $this->apiToolAccess?->assignableTools((string)$this->userId) ?? [];
             foreach ($builtInTools as $builtIn) {
+                if (is_string($builtIn['implied_by'] ?? null)) {
+                    // Comes with another tool and cannot be chosen on its own.
+                    continue;
+                }
                 $apiTool = null;
                 if (OpenApiToolCatalog::parseToolName((string)$builtIn['name']) !== null) {
                     $apiTool = $assignableApiTools[$builtIn['name']] ?? null;

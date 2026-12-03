@@ -4,9 +4,36 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 ## [Unreleased]
 
+## 3.1.0 – 2026-12-03
+
+Bots for several teams can be approved, bots read long documents to the end and answer only what people write, and the app menu follows the branding and the groups the app is limited to. The upgrade adds one database migration, a column for approvals that are still collected. Reload open Talk AI pages once after the upgrade.
+
+### Added
+
+- A bot can read a file that was put into the chat from start to end. Until now it could only search uploaded files, so "improve this file" or "summarise the whole document" made it search again and again until the request was stopped. The capability "Read documents in chat" now includes the tool `room_read_document` next to the search: every bot with that capability has it from its next message, nothing has to be switched on. It reads the text that was indexed for the search.
+- Administrators of models with a large context window can raise how much text one request may read: `occ config:app:set educai agent_read_budget_chars --value=120000` (12,000 to 480,000 characters, default 48,000).
+
+### Changed
+
+- Wiki pages are read in pieces of up to 16,000 characters instead of 3,000. One request reads up to 48,000 characters of wiki pages and uploaded documents. That is as much as twelve steps could deliver before, but it now takes three, which leaves steps for the answer. When that amount is used up, the bot answers with what it has read and names the page or document and the position to continue from. A passage the model asks for twice in one request is sent once.
+- The last of the twelve steps of a request is kept for the answer. A request that needs more steps now ends with an answer that says what is done and what is missing, followed by a note that the step limit was reached. The note and the answer are part of the conversation, so "continue" picks up from there. The same answer step follows when a request reaches its 24 tool calls or repeats a tool call without progress; the tool calls of that step are not executed.
+- A bot for several groups or teams is approved part by part: one admin of each group or team approves for it, and the bot goes live when all of them have. Groups or teams the submitter manages count as approved when the bot is submitted. Any reviewer can still reject the submission. A changed submission is reviewed again by all, also when only its knowledge sources changed.
+- Nextcloud administrators can review team bots, like group bots before, and decide for all teams at once.
+- "To review" lists a bot for everybody who manages one of its groups or teams, with the progress. The counter in the navigation counts what still waits for a decision of this user.
+- API: bots carry `scope_approvals`, a list of `{id, by, at}` for the groups or teams that approved the waiting version (with `by_name` in the own bot list and in `/approvals`). `/approvals` adds `reviewable_scope_ids`, the groups or teams the reviewer decides for. `POST /api/v1/bots/{id}/approve` can answer with `approval_status: "pending"` when other groups or teams are still asked.
+
 ### Fixed
 
 - Bots no longer answer the events of a conversation. Talk reports to a bot when somebody sets the description, renames the conversation, adds or removes a participant, changes a setting, edits or deletes a message or starts a call. Talk AI took each of these as a message from that person, except for a new thread: a bot that answers every message replied to "set the description", and a bot that answers its mention replied when a conversation was renamed to a name with that mention in it. A new poll and a shared location were answered the same way. Now only written messages and shared files reach a bot.
+- A request that ran out of steps no longer answers "Sorry, I'm having trouble connecting to the AI service right now". If no answer could be written at all, the bot says that the request needed more steps than one request allows, or that it took too long. The connection message is left for a provider that really cannot be reached.
+- Documents uploaded from now on record where each indexed piece starts, so a document is read back exactly as it was converted. Documents indexed before are put together from the overlap of their pieces.
+- Talk AI no longer appears in the app menu of users outside the groups it is limited to. Since Nextcloud 34 an app that is limited to groups starts for every user, and Talk AI added its menu entry without checking access. Those users saw the entry, with a broken icon when a custom icon is uploaded, and got "App is not enabled" when they opened it.
+- The app menu shows the display name and icon of the branding on Nextcloud 35 as well, also in the desktop and mobile clients. Nextcloud 35 replaced them with the name and icon from the app's package metadata.
+- Custom menu (`side_menu`) shows the display name of the branding. `educai:branding:set` and `reset` now also write the app setting Custom menu reads, and the upgrade copies a name that was set before.
+- A bot for several teams could wait for approval forever. Only somebody who managed every one of its teams could review it, and Nextcloud administrators could not review team bots at all, so with no such person the bot was in nobody's "To review". The same was true for a team that was added to an approved bot.
+- A waiting change that makes a bot personal could be decided by nobody. Making a bot personal now takes effect at once, also while another change waits.
+- An approval could land on a bot that its owner changed at the same moment. Decisions about one bot now run one after the other, each on the bot as it is then.
+- The review named "the admins of the teams" as reviewers although none of them could decide alone. It now says who really reviews, and the bot page of the owner shows which groups or teams have approved and which are still asked.
 
 ## 3.0.2 – 2026-11-11
 

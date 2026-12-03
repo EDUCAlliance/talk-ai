@@ -50,6 +50,21 @@ class ToolsControllerTest extends TestCase {
 		$this->assertSame('translated:Search through indexed documents attached to this bot.', $tool['description']);
 	}
 
+	public function testAvailableLeavesOutToolsThatComeWithAnotherTool(): void {
+		$toolRegistry = $this->createMock(ToolRegistry::class);
+		$toolRegistry->method('getEnabledTools')->willReturn([]);
+		$providerRegistry = $this->createMock(ToolProviderRegistry::class);
+		$providerRegistry->method('getAvailableTools')->willReturn([
+			['name' => BuiltInToolProvider::TOOL_ROOM_SEARCH, 'description' => 'Search'],
+			['name' => BuiltInToolProvider::TOOL_ROOM_READ, 'description' => 'Read', 'implied_by' => BuiltInToolProvider::TOOL_ROOM_SEARCH],
+		]);
+
+		$tools = $this->createController($toolRegistry, $providerRegistry, $this->createL10n())->available()->getData()['tools'];
+
+		// The bot form shows one switch per capability; a second tool here would get a card of its own.
+		$this->assertSame([BuiltInToolProvider::TOOL_ROOM_SEARCH], array_column($tools, 'builtin_name'));
+	}
+
 	public function testAvailableOffersOnlyApiToolsTheUserMayAssign(): void {
 		$toolRegistry = $this->createMock(ToolRegistry::class);
 		$toolRegistry->method('getEnabledTools')->willReturn([]);

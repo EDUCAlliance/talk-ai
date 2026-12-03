@@ -118,6 +118,38 @@ class RoomDocumentIngestionServiceTest extends TestCase {
 		}
 	}
 
+	public function testEveryChunkRecordsWhereItStartsInTheText(): void {
+		$content = str_repeat('0123456789', 160);
+		[$service, , $vectors, $client] = $this->fixture($content, '/alice/files/notes.txt');
+		$client->method('embedTexts')->willReturnCallback(static fn (array $texts): array => array_fill(0, count($texts), [0.1, 0.2]));
+		$stored = [];
+		$vectors->method('insert')->willReturnCallback(static function (RoomDocumentEmbedding $embedding) use (&$stored): RoomDocumentEmbedding {
+			$stored[] = $embedding;
+			return $embedding;
+		});
+
+		$this->assertSame('ready', $this->ingest($service)->getStatus());
+
+		// Default settings: 750 characters per chunk, 50 of them repeated from the chunk before.
+		$this->assertSame([0, 700, 1400], array_map(
+			static fn (RoomDocumentEmbedding $embedding): int => json_decode($embedding->getMetadata(), true, 512, JSON_THROW_ON_ERROR)['chunk_offset'],
+			$stored
+		));
+		$this->assertSame(['11:0', '11:1', '11:2'], array_map(static fn (RoomDocumentEmbedding $embedding): string => $embedding->getChunkId(), $stored));
+		foreach ($stored as $index => $embedding) {
+			$this->assertSame(mb_substr($content, $index * 700, 750), $embedding->getChunkText());
+		}
+	}
+
+	public function testChunkSettingsFallBackToTheDefaultsAndGiveTheStep(): void {
+		$this->assertSame([750, 50], RoomDocumentIngestionService::chunkSettings([]));
+		$this->assertSame([750, 50], RoomDocumentIngestionService::chunkSettings(['rag_chunk_size' => 0, 'rag_chunk_overlap' => -1]));
+		$this->assertSame([1200, 0], RoomDocumentIngestionService::chunkSettings(['rag_chunk_size' => 1200, 'rag_chunk_overlap' => 0]));
+		$this->assertSame(700, RoomDocumentIngestionService::chunkStep(750, 50));
+		$this->assertSame(1, RoomDocumentIngestionService::chunkStep(750, 5000));
+		$this->assertSame(1, RoomDocumentIngestionService::chunkStep(0, 0));
+	}
+
 	#[DataProvider('overlaps')]
 	public function testChunkOverlapIsClamped(int $size, int $overlap, array $expected): void {
 		$service = (new \ReflectionClass(RoomDocumentIngestionService::class))->newInstanceWithoutConstructor();
