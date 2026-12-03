@@ -31,6 +31,7 @@ use OCA\EducAI\Jobs\ReindexBotSourceJob;
 use OCA\EducAI\Jobs\SyncRagSourceJob;
 use OCA\EducAI\Jobs\SyncWikiRootIndexJob;
 use OCA\EducAI\Listener\BotPickerListener;
+use OCA\EducAI\Listener\NavigationEntryListener;
 use OCA\EducAI\Listener\RagFileEventListener;
 use OCA\EducAI\Listener\TalkEnabledListener;
 use OCA\EducAI\Listener\WikiFileEventListener;
@@ -97,8 +98,8 @@ use OCP\Files\Events\Node\NodeWrittenEvent;
 use OCP\IConfig;
 use OCP\IContainer;
 use OCP\IL10N;
-use OCP\INavigationManager;
 use OCP\IURLGenerator;
+use OCP\Navigation\Events\LoadAdditionalEntriesEvent;
 
 class Application extends App implements IBootstrap {
 
@@ -692,6 +693,8 @@ class Application extends App implements IBootstrap {
 		});
 
 		$context->registerReferenceProvider(BotReferenceProvider::class);
+		// The app menu entry with the configured name and icon, only for users who may use the app.
+		$context->registerEventListener(LoadAdditionalEntriesEvent::class, NavigationEntryListener::class);
 		$context->registerEventListener(CollectToolProvidersEvent::class, CatalogueToolProviderListener::class);
 		$context->registerEventListener(CollectToolProvidersEvent::class, OpenApiToolProviderListener::class);
 
@@ -739,20 +742,6 @@ class Application extends App implements IBootstrap {
 	public function boot(IBootContext $context): void {
 		$context->injectFn(function (IInitialState $initialState, BrandingService $brandingService): void {
 			$initialState->provideLazyInitialState('branding', static fn (): array => $brandingService->getPublicState());
-		});
-
-		$context->injectFn(function (INavigationManager $navigationManager, IURLGenerator $urlGenerator, IL10N $l10n, AppIconService $appIconService, BrandingService $brandingService): void {
-			$navigationManager->add(static function () use ($urlGenerator, $l10n, $appIconService, $brandingService): array {
-				return [
-					'id' => self::APP_ID,
-					'order' => 100,
-					'href' => $urlGenerator->linkToRoute('educai.page.index'),
-					'name' => $brandingService->getDisplayName(),
-					'icon' => $appIconService->getAppNavigationIcon(),
-					'type' => INavigationManager::TYPE_APPS,
-					'app' => self::APP_ID,
-				];
-			});
 		});
 
 		$context->injectFn(function (IConfig $config, IJobList $jobList): void {

@@ -6,6 +6,7 @@ namespace OCA\EducAI\Tests\Unit\Migration;
 
 use OCA\EducAI\Migration\RegisterTalkBotRepairStep;
 use OCA\EducAI\Migration\RepairTalkWebhookUrl;
+use OCA\EducAI\Migration\SyncBrandedMenuName;
 use OCA\EducAI\Service\TalkBotRegistrationService;
 use OCP\Migration\IOutput;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -39,7 +40,7 @@ class RepairTalkWebhookUrlTest extends TestCase {
 		$info = simplexml_load_file(__DIR__ . '/../../../appinfo/info.xml');
 		$this->assertNotFalse($info);
 		$this->assertSame(
-			[RepairTalkWebhookUrl::class],
+			[RepairTalkWebhookUrl::class, SyncBrandedMenuName::class],
 			array_map('strval', $info->xpath('/info/repair-steps/post-migration/step')),
 		);
 		$this->assertSame(

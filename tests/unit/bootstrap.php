@@ -247,6 +247,11 @@ PHP);
         eval('namespace OCP\\EventDispatcher; class Event {}');
         return;
     }
+    if ($class === 'OCP\\Navigation\\Events\\LoadAdditionalEntriesEvent') {
+        eval('namespace OCP\\Navigation\\Events; class LoadAdditionalEntriesEvent extends \\OCP\\EventDispatcher\\Event {}');
+        return;
+    }
+
     if ($class === 'OCP\\Files\\Events\\Node\\AbstractNodeEvent') {
         eval(<<<'PHP'
 namespace OCP\Files\Events\Node;
@@ -497,6 +502,18 @@ interface IConfig {
 	public function getUserValue($userId, $appName, $key, $default = '');
 	public function setUserValue($userId, $appName, $key, $value, $preCondition = null);
 	public function deleteUserValue($userId, $appName, $key);
+}
+PHP);
+			return;
+	}
+
+	if ($class === 'OCP\\INavigationManager') {
+		eval(<<<'PHP'
+namespace OCP;
+
+interface INavigationManager {
+	public const TYPE_APPS = 'link';
+	public function add($entry);
 }
 PHP);
 			return;

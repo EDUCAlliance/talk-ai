@@ -19,12 +19,25 @@ sudo -u www-data php occ educai:branding:reset
 name **Talk AI**, not storage or Catalogue defaults. These commands do not edit
 package files, install a second app, or change any user's bot name/mention.
 
-On the next page load the navigation, app interface, personal/admin settings
-sections and Smart Picker show the configured name. The existing app-managed Talk
-registration is renamed in place; its ID, enabled state, room activations,
-features and webhook secret are preserved. If updating Talk fails, the command
-reports that the UI setting was saved but the Talk change is outstanding, and
-returns a nonzero status. Resolve the reported problem and rerun the command.
+On the next page load the app menu, the app interface, the personal and admin
+settings sections and the Smart Picker show the configured name. The app menu entry
+is also what the Nextcloud desktop and mobile clients list. Talk AI adds that entry
+itself, with the configured name and icon, and only for users the app is enabled
+for. It is not declared in `appinfo/info.xml`, because Nextcloud 35 would replace
+it with the package name and icon. Since Nextcloud 34 an app that is limited to
+groups also runs for users outside them, so the entry checks access itself.
+
+The app [Custom menu](https://apps.nextcloud.com/apps/side_menu) (`side_menu`) takes
+the icon from the app menu entry and the name from the app setting
+`app.navigation.name`. `set` and `reset` write that setting as well, and the upgrade
+to this version copies a display name that was set before. A name entered there by
+hand is kept by the upgrade and replaced by the next `set` or `reset`.
+
+The existing app-managed Talk registration is renamed in place; its ID, enabled
+state, room activations, features and webhook secret are preserved. If updating
+Talk fails, the command reports that the UI setting was saved but the Talk change
+is outstanding, and returns a nonzero status. Resolve the reported problem and
+rerun the command.
 When no managed registration exists, a future registration uses the saved name.
 
 The Nextcloud application management/package metadata remains **Talk AI** and the

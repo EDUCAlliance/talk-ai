@@ -25,6 +25,10 @@ Bots finish work on long documents and wiki pages instead of failing. No databas
 - A request that ran out of steps no longer answers "Sorry, I'm having trouble connecting to the AI service right now". If no answer could be written at all, the bot says that the request needed more steps than one request allows, or that it took too long. The connection message is left for a provider that really cannot be reached.
 - Documents uploaded from now on record where each indexed piece starts, so a document is read back exactly as it was converted. Documents indexed before are put together from the overlap of their pieces.
 
+- Talk AI no longer appears in the app menu of users outside the groups it is limited to. Since Nextcloud 34 an app that is limited to groups starts for every user, and Talk AI added its menu entry without checking access. Those users saw the entry, with a broken icon when a custom icon is uploaded, and got "App is not enabled" when they opened it.
+- The app menu shows the display name and icon of the branding on Nextcloud 35 as well, also in the desktop and mobile clients. Nextcloud 35 replaced them with the name and icon from the app's package metadata.
+- Custom menu (`side_menu`) shows the display name of the branding. `educai:branding:set` and `reset` now also write the app setting Custom menu reads, and the upgrade copies a name that was set before.
+
 ## 3.0.2 – 2026-11-11
 
 Two fixes for document conversion with Docling. No database change.
