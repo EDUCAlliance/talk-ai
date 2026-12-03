@@ -8,6 +8,7 @@ use Exception;
 use OCA\EducAI\Db\EmbeddingMapper;
 use OCA\EducAI\Db\RoomDocumentEmbedding;
 use OCA\EducAI\Db\RoomDocumentEmbeddingMapper;
+use OCA\EducAI\Db\RoomDocumentSource;
 use OCA\EducAI\Db\RoomDocumentSourceMapper;
 use OCA\EducAI\Db\RoomImageEmbedding;
 use OCA\EducAI\Db\RoomImageEmbeddingMapper;
@@ -31,6 +32,7 @@ class BuiltInToolProvider {
     // RAG tools - require bot context to execute
     public const TOOL_RAG_SEARCH = 'rag_search_documents';
     public const TOOL_ROOM_SEARCH = 'room_search_documents';
+    public const TOOL_ROOM_READ = 'room_read_document';
     public const TOOL_ROOM_IMAGE_SEARCH = 'room_search_images';
     public const TOOL_ATTACHMENT_IMAGE = 'attachment_analyze_image';
     public const TOOL_ATTACHMENT_AUDIO = 'attachment_transcribe_audio';
@@ -66,6 +68,8 @@ class BuiltInToolProvider {
         'document_source_ids' => [],
         'image_source_ids' => [],
     ];
+    /** @var array{key:string,text:string}|null Text of the room document read last in this request */
+    private ?array $roomDocumentTextCache = null;
 
     public function __construct(
         SettingsService $settingsService,
@@ -120,6 +124,7 @@ class BuiltInToolProvider {
      * @param InvocationContextInput|null $context
      */
     public function setInvocationContext(?array $context): void {
+        $this->roomDocumentTextCache = null;
         if ($context === null) {
             $this->currentInvocationContext = [
                 'bot_id' => null,
@@ -192,7 +197,7 @@ class BuiltInToolProvider {
         if ($this->isRoomSearchAvailable()) {
             $tools[] = $this->withPolicy([
                 'name' => self::TOOL_ROOM_SEARCH,
-                'description' => 'Search the documents uploaded inside the current Nextcloud Talk room for this bot. This can be used together with the global knowledge-base search.',
+                'description' => 'Search the documents uploaded inside the current Nextcloud Talk room for this bot and return the best-matching excerpts. This can be used together with the global knowledge-base search. To read a whole document in order, use room_read_document.',
                 'schema' => [
                     'type' => 'object',
                     'properties' => [
@@ -212,6 +217,30 @@ class BuiltInToolProvider {
                         ],
                     ],
                     'required' => ['query'],
+                ],
+            ]);
+            $tools[] = $this->withPolicy([
+                'name' => self::TOOL_ROOM_READ,
+                // Part of reading documents in chat: it comes with the room search and is not assigned on its own.
+                'implied_by' => self::TOOL_ROOM_SEARCH,
+                'description' => 'Read a document that was uploaded in the current Nextcloud Talk room as plain text, in order from the start. Use this when the task needs the whole document or an exact passage: summarizing, reviewing, translating, rewriting or improving it. Call it without `document` to list the uploaded documents. If the response has has_more=true, continue with offset=next_offset. One request can read a limited amount of text in total: for a specific question about a long document use room_search_documents, and if a read is refused, tell the user the document and the offset needed to continue.',
+                'schema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'document' => [
+                            'type' => 'string',
+                            'description' => 'File name or ID of the uploaded document. May be omitted when there is only one.',
+                        ],
+                        'offset' => [
+                            'type' => 'integer',
+                            'description' => 'UTF-8 character offset into the document text. Use 0 for the beginning, or next_offset from a previous response.',
+                            'default' => 0,
+                        ],
+                        'limit' => [
+                            'type' => 'integer',
+                            'description' => 'Maximum number of UTF-8 characters to return. Omit it to get as much as one call allows.',
+                        ],
+                    ],
                 ],
             ]);
         }
@@ -316,7 +345,7 @@ class BuiltInToolProvider {
 
         $tools[] = $this->withPolicy([
             'name' => self::TOOL_WIKI_READ_PAGE,
-            'description' => 'Read one Markdown, TXT, or JSON page from the bot\'s persistent wiki. Paths are relative to the wiki root. If the response has has_more=true, continue with offset=next_offset before finishing an incomplete review, or tell the user the path and next_offset needed to continue later.',
+            'description' => 'Read one Markdown, TXT, or JSON page from the bot\'s persistent wiki. Paths are relative to the wiki root. If the response has has_more=true, continue with offset=next_offset before finishing an incomplete review, or tell the user the path and next_offset needed to continue later. One request can read a limited amount of text in total; if a read is refused, tell the user the path and the offset needed to continue.',
             'schema' => [
                 'type' => 'object',
                 'properties' => [
@@ -331,8 +360,7 @@ class BuiltInToolProvider {
                     ],
                     'limit' => [
                         'type' => 'integer',
-                        'description' => 'Maximum number of UTF-8 characters to return. Defaults to 3000 and is capped server-side.',
-                        'default' => 3000,
+                        'description' => 'Maximum number of UTF-8 characters to return. Omit it to get as much as one call allows.',
                     ],
                 ],
                 'required' => ['path'],
@@ -410,6 +438,7 @@ class BuiltInToolProvider {
         return in_array($toolName, [
             self::TOOL_RAG_SEARCH,
             self::TOOL_ROOM_SEARCH,
+            self::TOOL_ROOM_READ,
             self::TOOL_ROOM_IMAGE_SEARCH,
             self::TOOL_ATTACHMENT_IMAGE,
             self::TOOL_ATTACHMENT_AUDIO,
@@ -444,6 +473,9 @@ class BuiltInToolProvider {
 
             case self::TOOL_ROOM_SEARCH:
                 return $this->executeRoomSearch($arguments);
+
+            case self::TOOL_ROOM_READ:
+                return $this->executeRoomRead($arguments);
 
             case self::TOOL_ROOM_IMAGE_SEARCH:
                 return $this->executeRoomImageSearch($arguments);
@@ -812,6 +844,8 @@ class BuiltInToolProvider {
         if ($moreAvailable > 0) {
             $text .= " ($moreAvailable more available, increase limit to see more)";
         }
+        // Said before the excerpts: the end of a long result is cut off at the tool output limit.
+        $text .= "\nThese are excerpts, not whole documents. To read a document in order from the start, call `room_read_document` with its name.";
         $text .= "\n\n";
 
         foreach ($results as $index => $result) {
@@ -830,6 +864,171 @@ class BuiltInToolProvider {
             $text .= sprintf(" [relevance: %.2f]\n", $score);
             $text .= "\n" . trim($chunk->getChunkText()) . "\n\n";
         }
+
+        return $text;
+    }
+
+    /**
+     * Read an uploaded room document in order, from the chunks the search works on.
+     *
+     * @param array<string,mixed> $arguments
+     */
+    private function executeRoomRead(array $arguments): array {
+        $botId = $this->currentInvocationContext['bot_id'];
+        $roomToken = $this->currentInvocationContext['room_token'];
+        if ($botId === null || $roomToken === null || $roomToken === '') {
+            return $this->errorResponse('Error: No room context available for reading room documents.');
+        }
+
+        $reference = isset($arguments['document']) && is_scalar($arguments['document']) ? trim((string)$arguments['document']) : '';
+        $offset = isset($arguments['offset']) && is_numeric($arguments['offset']) ? max(0, (int)$arguments['offset']) : 0;
+        $limit = isset($arguments['limit']) && is_numeric($arguments['limit']) && (int)$arguments['limit'] > 0
+            ? (int)$arguments['limit']
+            : AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT;
+        $limit = min($limit, AgentExecutor::MAX_READ_OUTPUT_LIMIT);
+
+        try {
+            $sources = array_values(array_filter(
+                $this->roomDocumentSourceMapper->findByBotAndRoom($botId, $roomToken),
+                static fn (RoomDocumentSource $source): bool => $source->getStatus() === 'ready'
+            ));
+            if ($sources === []) {
+                return $this->errorResponse('No readable documents have been uploaded in this room.', 'no_room_documents');
+            }
+
+            $matches = $this->matchRoomDocuments($sources, $reference);
+            if (count($matches) !== 1) {
+                $listing = $this->roomDocumentListing($matches === [] ? $sources : $matches);
+                if ($reference === '') {
+                    return $this->jsonResponse([
+                        'success' => true,
+                        'action' => 'list',
+                        'documents' => $listing['documents'],
+                        'omitted_count' => $listing['omitted_count'],
+                        'note' => 'Call room_read_document again with `document` set to one of these names or IDs.',
+                    ]);
+                }
+
+                return $this->errorResponse(
+                    ($matches === []
+                        ? 'No uploaded document in this room matches "' . $reference . '".'
+                        : 'Several uploaded documents match "' . $reference . '". Use the ID.')
+                    . ' Available documents: ' . json_encode($listing['documents'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+                    $matches === [] ? 'document_not_found' : 'document_ambiguous'
+                );
+            }
+
+            $source = $matches[0];
+            $content = $this->roomDocumentText($source);
+            $totalLength = mb_strlen($content, 'UTF-8');
+            $slice = mb_substr($content, $offset, $limit, 'UTF-8');
+            $returnedLength = mb_strlen($slice, 'UTF-8');
+            $nextOffset = $offset + $returnedLength;
+            $hasMore = $nextOffset < $totalLength;
+
+            return $this->jsonResponse([
+                'success' => true,
+                'action' => 'read',
+                'document' => $source->getDisplayName(),
+                'document_id' => $source->getId(),
+                'offset' => $offset,
+                'limit' => $limit,
+                'returned_length' => $returnedLength,
+                'total_length' => $totalLength,
+                'has_more' => $hasMore,
+                'next_offset' => $hasMore ? $nextOffset : null,
+                'content' => $slice,
+            ]);
+        } catch (Exception $e) {
+            $this->logger->error('Room document read failed', [
+                'bot_id' => $botId,
+                'room_token' => $roomToken,
+                'exception' => $e,
+            ]);
+            return $this->errorResponse('Reading the room document failed. Please try again later.', 'read_failed');
+        }
+    }
+
+    /**
+     * The documents a reference from the model stands for: an ID, a file name, or a part of one. Without a
+     * reference it is the document of the current message, or every document of the room.
+     *
+     * @param array<int,RoomDocumentSource> $sources
+     * @return array<int,RoomDocumentSource>
+     */
+    private function matchRoomDocuments(array $sources, string $reference): array {
+        $currentIds = $this->currentInvocationContext['document_source_ids'];
+        $current = array_values(array_filter(
+            $sources,
+            static fn (RoomDocumentSource $source): bool => in_array($source->getId(), $currentIds, true)
+        ));
+        if ($reference === '') {
+            return count($current) === 1 ? $current : $sources;
+        }
+
+        if (ctype_digit($reference)) {
+            foreach ($sources as $source) {
+                if ($source->getId() === (int)$reference) {
+                    return [$source];
+                }
+            }
+        }
+
+        $needle = mb_strtolower($reference, 'UTF-8');
+        foreach ([true, false] as $exact) {
+            $matches = array_values(array_filter(
+                $sources,
+                static function (RoomDocumentSource $source) use ($needle, $exact): bool {
+                    $name = mb_strtolower($source->getDisplayName(), 'UTF-8');
+                    return $exact ? $name === $needle : str_contains($name, $needle);
+                }
+            ));
+            if (count($matches) > 1) {
+                // The same name twice: the file of the current message is the one meant.
+                $ofCurrentMessage = array_values(array_filter(
+                    $matches,
+                    static fn (RoomDocumentSource $source): bool => in_array($source, $current, true)
+                ));
+                return count($ofCurrentMessage) === 1 ? $ofCurrentMessage : $matches;
+            }
+            if ($matches !== []) {
+                return $matches;
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * @param array<int,RoomDocumentSource> $sources Newest first
+     * @return array{documents:array<int,array{id:int,name:string,uploaded:string}>,omitted_count:int}
+     */
+    private function roomDocumentListing(array $sources): array {
+        $documents = [];
+        foreach (array_slice($sources, 0, 20) as $source) {
+            $documents[] = [
+                'id' => $source->getId(),
+                'name' => mb_substr($source->getDisplayName(), 0, 120, 'UTF-8'),
+                'uploaded' => gmdate('Y-m-d', $source->getCreatedAt()),
+            ];
+        }
+
+        return ['documents' => $documents, 'omitted_count' => max(0, count($sources) - count($documents))];
+    }
+
+    private function roomDocumentText(RoomDocumentSource $source): string {
+        $key = $source->getId() . ':' . (string)$source->getLastIndexedAt();
+        if ($this->roomDocumentTextCache !== null && $this->roomDocumentTextCache['key'] === $key) {
+            return $this->roomDocumentTextCache['text'];
+        }
+
+        [$chunkSize, $chunkOverlap] = RoomDocumentIngestionService::chunkSettings($this->settingsService->getRagConfig());
+        $text = RoomDocumentTextAssembler::assemble(
+            $this->roomDocumentEmbeddingMapper->findChunkTextsBySource($source->getId()),
+            $chunkSize,
+            $chunkOverlap
+        );
+        $this->roomDocumentTextCache = ['key' => $key, 'text' => $text];
 
         return $text;
     }
@@ -1180,9 +1379,9 @@ class BuiltInToolProvider {
         $offset = isset($arguments['offset']) && is_numeric($arguments['offset'])
             ? (int)$arguments['offset']
             : 0;
-        $limit = isset($arguments['limit']) && is_numeric($arguments['limit'])
+        $limit = isset($arguments['limit']) && is_numeric($arguments['limit']) && (int)$arguments['limit'] > 0
             ? (int)$arguments['limit']
-            : 3000;
+            : AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT;
 
         try {
             return $this->jsonResponse($this->wikiService->readPage($botId, $path, $offset, $limit, $config));

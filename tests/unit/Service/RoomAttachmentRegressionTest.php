@@ -56,10 +56,11 @@ class RoomAttachmentRegressionTest extends TestCase {
 		$registry = new ToolProviderRegistry($provider, $this->createMock(IEventDispatcher::class), $this->createMock(LoggerInterface::class));
 		$executor = new AgentExecutor($this->createMock(LLMClient::class), $this->createMock(McpClient::class), $this->createMock(ToolRegistry::class), $registry, $this->createMock(LoggerInterface::class));
 		$method = new ReflectionMethod(AgentExecutor::class, 'executePreparedToolCall');
-		return $method->invoke($executor, [
+		$reads = ['limit' => AgentExecutor::DEFAULT_READ_OUTPUT_LIMIT, 'remaining' => AgentExecutor::DEFAULT_READ_OUTPUT_BUDGET, 'delivered' => []];
+		return $method->invokeArgs($executor, [[
 			'toolCall' => ['id' => 'probe', 'type' => 'function', 'function' => ['name' => $name, 'arguments' => json_encode($arguments)]],
 			'toolName' => $name, 'toolContext' => ['config' => []], 'arguments' => $arguments, 'rejection' => null,
-		], [$name => []], null, new AgentRunControl(300));
+		], [$name => []], null, new AgentRunControl(300), &$reads]);
 	}
 
 	public function testRoomProviderPauseKeepsSafeRetryDetailsThroughAgent(): void {

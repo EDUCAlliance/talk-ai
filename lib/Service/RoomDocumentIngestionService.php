@@ -109,17 +109,9 @@ class RoomDocumentIngestionService {
 				throw new DoclingEmptyResultException('The document contains no readable text');
 			}
 
-			$ragConfig = $this->settingsService->getRagConfig();
-			$chunkSize = $ragConfig['rag_chunk_size'] ?? 750;
-			if (!is_int($chunkSize) || $chunkSize <= 0) {
-				$chunkSize = 750;
-			}
-			$chunkOverlap = $ragConfig['rag_chunk_overlap'] ?? 50;
-			if (!is_int($chunkOverlap) || $chunkOverlap < 0) {
-				$chunkOverlap = 50;
-			}
-
+			[$chunkSize, $chunkOverlap] = self::chunkSettings($this->settingsService->getRagConfig());
 			$chunks = $this->chunkText($content, $chunkSize, $chunkOverlap);
+			$chunkStep = self::chunkStep($chunkSize, $chunkOverlap);
 			if ($chunks === []) {
 				throw new Exception('Unable to create document chunks for room ingestion');
 			}
@@ -160,6 +152,8 @@ class RoomDocumentIngestionService {
 					'mime_type' => $source->getMimeType(),
 					'node_id' => $source->getNodeId(),
 					'chunk_index' => $index,
+					// Where the chunk starts in the text, so that the document can be read in order again.
+					'chunk_offset' => $index * $chunkStep,
 				]) ?: '{}');
 				$embedding->setScore(null);
 				$embedding->setCreatedAt($now);
@@ -300,7 +294,7 @@ class RoomDocumentIngestionService {
 	 */
 	private function chunkText(string $text, int $chunkSize, int $overlap): array {
 		$chunkSize = max(1, $chunkSize);
-		$overlap = max(0, min($overlap, $chunkSize - 1));
+		$step = self::chunkStep($chunkSize, $overlap);
 		$chunks = [];
 		$length = mb_strlen($text, 'UTF-8');
 		$offset = 0;
@@ -310,9 +304,35 @@ class RoomDocumentIngestionService {
 				break;
 			}
 			$chunks[] = $chunk;
-			$offset += max(1, $chunkSize - $overlap);
+			$offset += $step;
 		}
 
 		return $chunks;
+	}
+
+	/**
+	 * Chunk size and overlap of the settings, in characters.
+	 *
+	 * @param array<string,mixed> $ragConfig
+	 * @return array{0:int,1:int}
+	 */
+	public static function chunkSettings(array $ragConfig): array {
+		$chunkSize = $ragConfig['rag_chunk_size'] ?? 750;
+		if (!is_int($chunkSize) || $chunkSize <= 0) {
+			$chunkSize = 750;
+		}
+		$chunkOverlap = $ragConfig['rag_chunk_overlap'] ?? 50;
+		if (!is_int($chunkOverlap) || $chunkOverlap < 0) {
+			$chunkOverlap = 50;
+		}
+
+		return [$chunkSize, $chunkOverlap];
+	}
+
+	/** Characters from the start of one chunk to the start of the next. */
+	public static function chunkStep(int $chunkSize, int $overlap): int {
+		$chunkSize = max(1, $chunkSize);
+
+		return max(1, $chunkSize - max(0, min($overlap, $chunkSize - 1)));
 	}
 }

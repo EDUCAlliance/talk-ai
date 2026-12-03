@@ -792,7 +792,7 @@ class TalkHandler {
 				static function (string $reason) use (&$traceStatus, &$traceErrorSummary): void {
 					if ($traceStatus === 'success') {
 						$traceStatus = 'incomplete';
-						$traceErrorSummary = 'Output limit reached (' . $reason . ')';
+						$traceErrorSummary = ($reason === 'length' ? 'Output limit reached (' : 'Step limit reached (') . $reason . ')';
 					}
 				},
 			);

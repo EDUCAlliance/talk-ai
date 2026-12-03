@@ -7601,3 +7601,15 @@ msgstr "{audience}, auch Gäste"
 #: src/utils/botDiff.js
 msgid "Also answers guests"
 msgstr "Antwortet auch Gästen"
+
+#: lib/Service/BotService.php
+msgid "Response possibly incomplete: step limit for one request reached. Ask me to continue if something is missing."
+msgstr "Antwort möglicherweise unvollständig: Schrittlimit für eine Anfrage erreicht. Fehlt etwas, dann schreib mir, dass ich weitermachen soll."
+
+#: lib/Service/BotService.php
+msgid "I could not finish this request: it needed more steps than one request allows. Please ask for a smaller part, or split the task into several messages."
+msgstr "Ich konnte diese Anfrage nicht abschließen: Sie hätte mehr Schritte gebraucht, als eine Anfrage erlaubt. Bitte frage nach einem kleineren Teil oder teile die Aufgabe auf mehrere Nachrichten auf."
+
+#: lib/Service/BotService.php
+msgid "I could not finish this request: it took longer than one request may run. Please ask for a smaller part, or try again."
+msgstr "Ich konnte diese Anfrage nicht abschließen: Sie hat länger gedauert, als eine Anfrage laufen darf. Bitte frage nach einem kleineren Teil oder versuche es erneut."
