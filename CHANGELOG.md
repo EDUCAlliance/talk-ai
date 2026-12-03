@@ -4,6 +4,10 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 ## [Unreleased]
 
+## 3.1.1 – 2026-12-03
+
+Fixes the update from 3.0.2 through the Apps page or `occ app:update`. No database change.
+
 ### Fixed
 
 - Updating from 3.0.2 to 3.1.0 through the Apps page or `occ app:update` stopped with "Call to undefined method OCA\EducAI\Service\BrandingService::adoptDisplayNameForCustomMenu()" and left Nextcloud in maintenance mode, asking for an upgrade. The step that passes the display name on to Custom menu used a method of the new version while the update still ran with the classes of the old one. It no longer depends on them, and a failure there no longer stops an update. An instance that is stuck after such an update finishes it with `occ upgrade`.
