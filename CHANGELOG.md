@@ -4,6 +4,10 @@ All notable changes to Talk AI (`educai`) are documented in this file. The forma
 
 ## [Unreleased]
 
+## 3.0.3 – 2026-12-03
+
+One fix for Nextcloud 34 and 35. No database change.
+
 ### Fixed
 
 - Talk AI no longer appears in the app menu of users outside the groups it is limited to. Since Nextcloud 34 an app that is limited to groups starts for every user, and Talk AI added its menu entry without checking access. Those users saw the entry, with a broken icon when a custom icon is uploaded, and got "App is not enabled" when they opened it.
