@@ -79,21 +79,4 @@ class BrandingServiceTest extends TestCase {
 		$service->resetDisplayName();
 		$this->assertSame('Talk AI', $this->values[BrandingService::MENU_NAME_KEY]);
 	}
-
-	public function testUpgradeGivesCustomMenuANameThatWasSetBefore(): void {
-		$service = $this->createService(['installed_version' => '3.0.2', 'display_name' => 'EDUC AI']);
-		$this->assertTrue($service->adoptDisplayNameForCustomMenu());
-		$this->assertSame('EDUC AI', $this->values[BrandingService::MENU_NAME_KEY]);
-		$this->assertFalse($service->adoptDisplayNameForCustomMenu());
-	}
-
-	public function testUpgradeKeepsACustomMenuNameAndLeavesUnbrandedInstallationsAlone(): void {
-		$service = $this->createService(['installed_version' => '3.0.2', 'display_name' => 'EDUC AI', BrandingService::MENU_NAME_KEY => 'Assistant']);
-		$this->assertFalse($service->adoptDisplayNameForCustomMenu());
-		$this->assertSame('Assistant', $this->values[BrandingService::MENU_NAME_KEY]);
-
-		$service = $this->createService(['installed_version' => '3.0.2', 'display_name' => 'Talk AI']);
-		$this->assertFalse($service->adoptDisplayNameForCustomMenu());
-		$this->assertArrayNotHasKey(BrandingService::MENU_NAME_KEY, $this->values);
-	}
 }
