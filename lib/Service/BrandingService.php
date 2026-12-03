@@ -62,24 +62,6 @@ class BrandingService {
 		$this->setDisplayName(self::DEFAULT_DISPLAY_NAME);
 	}
 
-	/**
-	 * Gives Custom menu a display name that was set before the app wrote it there. A name Custom menu
-	 * already has is kept, and an installation without branding gets no entry.
-	 *
-	 * @return bool whether the name was written
-	 */
-	public function adoptDisplayNameForCustomMenu(): bool {
-		if ($this->config === null) {
-			return false;
-		}
-		$name = $this->getDisplayName();
-		if ($name === self::DEFAULT_DISPLAY_NAME || $this->config->getAppValue(self::APP_ID, self::MENU_NAME_KEY, '') !== '') {
-			return false;
-		}
-		$this->config->setAppValue(self::APP_ID, self::MENU_NAME_KEY, $name);
-		return true;
-	}
-
 	/** @return array{displayName:string,wikiRootFolder:string} */
 	public function getPublicState(): array {
 		return [
